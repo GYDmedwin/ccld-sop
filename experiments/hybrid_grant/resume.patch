@@ -1,0 +1,62 @@
+--- a/cluster_manager/runtime/rail_health.py
++++ b/cluster_manager/runtime/rail_health.py
+@@ -160,22 +160,28 @@
+             repairs=repairs,
+             dp_groups=len(pairs),
+         )
+-        if common < 2:
++        # An epoch contains only the updates made after its verified load.
++        # Keep all public step IDs absolute. Index this epoch's local arrays
++        # relative to the checkpoint, never fill in absent historical samples.
++        offset = view.steps.expected_load or 0
++        if offset and (view.loaded != offset or common <= offset):
++            return bad
++        if not offset and common < 2:
+             return bad if repairs else result
+         end = {}
+         for r in ranks:
+             u = self.updates[r]
+             if any(
+                 i not in u or u[i]["worker_pid"] != view.instances[r]["pid"]
+-                for i in range(1, common + 1)
+-            ):
+-                return bad
+-            end[r] = [u[i]["mono"] for i in range(1, common + 1)]
++                for i in range(1 + offset, common + 1)
++            ):
++                return bad
++            end[r] = [u[i]["mono"] for i in range(1 + offset, common + 1)]
+             if end[r] != sorted(end[r]):
+                 return bad
+ 
+         def step(r, t):
+-            i = bisect_left(end[r], t) + 1
++            i = bisect_left(end[r], t) + 1 + offset
+             if i <= common and self.updates[r][i]["begin"] <= t:
+                 return i
+             return None
+@@ -200,12 +206,12 @@
+         result["sending_ranks"] = {k: sorted(v) for k, v in active.items()}
+         if any(
+             len({self.updates[r][i]["samples"] for r in ranks}) != 1
+-            for i in range(1, common + 1)
++            for i in range(1 + offset, common + 1)
+         ):
+             return bad
+-        ref_end = min((f["step"] - 1 for f in repairs), default=12 + self.reference)
++        ref_end = min((f["step"] - 1 for f in repairs), default=offset + 12 + self.reference)
+         post = max((f["step"] for f in repairs), default=ref_end) + 1
+-        if common < ref_end or ref_end <= self.reference:
++        if common < ref_end or ref_end - offset <= self.reference:
+             return result
+         # Require paired, identical operations in every gradient group and
+         # align them independently with the two local training clocks.
+@@ -241,7 +247,7 @@
+                 return None
+             # Throughput over a full interval. Late pipeline ranks must commit too.
+             step_ms = (
+-                max(end[r][last - 1] - end[r][first - 2] for r in ranks)
++                max(end[r][last - offset - 1] - end[r][first - offset - 2] for r in ranks)
+                 / len(ids)
+                 / 1e6
+             )

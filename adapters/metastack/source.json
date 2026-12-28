@@ -1,0 +1,13 @@
+{
+  "revision": "335b5a38f00cd6971ccfc01c3ce8d5af67bc399e",
+  "base": {
+    "integration.patch": "52c5eb3f807e1f19bf04d41d3122546664c026c8f69ca5d11573255bce47f9a1",
+    "ccld_async.inc": "e2eb79715f491cedb77f08a85fc57716feb313eec77f14603e67b6c79a4a8699"
+  },
+  "native": {
+    "job_mgr.c": "bf4f8b6943d410c02a0ae4043fa9c6c4a22c886c2cd58dfcfe4e75019f6e33f2",
+    "controller.c": "2f377ac439d4b5c7aa5dcc413b87d9e1ae9b56475367dbc672c6512ba2e04e9d",
+    "node_mgr.c": "baaff3a0cd81c43861cd04a3b09d6af05b28d45928bd0f480c4c243bdddf6dcf",
+    "node_scheduler.c": "fc901bfd1dbf445c28273e18df4a65119e0109274e42ab82ae41b415209415d0"
+  }
+}

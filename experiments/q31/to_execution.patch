@@ -1,0 +1,447 @@
+diff --git a/adapters/cm.py b/adapters/cm.py
+--- a/adapters/cm.py
++++ b/adapters/cm.py
+@@ -109,6 +109,7 @@
+         self.refresh = True
+         self.probe_key = None
+         self.capacity = None
++        self.executor = None
+         self.last_benefit = None
+         self.retry_after = 0
+         self.resources = Resources()
+@@ -190,6 +191,8 @@
+ 
+     def _survivor_point(self, hosts):
+         dp = self.dp
++        if self.executor and not self.executor.read_dp:
++            return None
+         if not dp or dp.phase != "WAITING_CAPACITY" or not dp.request:
+             return None
+         b = dp.binding
+@@ -254,6 +257,10 @@
+ 
+     def evaluate(self):
+         """Called after draining a batch, and on idle ticks for incomplete evidence."""
++        if self.executor and self.executor.activated:
++            # This inbox belongs to the retired generation. The new workers
++            # report to a fresh inbox, even when all hosts stayed the same.
++            return JobCommand.NONE
+         now = time.monotonic()
+         view = self.view
+         summary = view.status()
+@@ -351,9 +358,25 @@
+             if session:
+                 session.reconsider(facts)
+                 session.poll()
+-            if not session or not session.hold:
++            if (not session or not session.hold) and (
++                not self.executor or session.checkpoints or session.restart
++            ):
+                 plan, benefit = consider(self, facts, health, plan, now)
+             if session:
++                # Registering the DP reader or the pair launcher alone cannot
++                # make an arbitrary checkpoint restart executable.
++                if (
++                    self.executor
++                    and not session.checkpoints
++                    and (
++                        (
++                            plan.scope == "whole_job"
++                            and plan.reason != "earlier_completion"
++                        )
++                        or (plan.missing_nodes and facts.replay_from is None)
++                    )
++                ):
++                    plan = Plan(Action.WAIT, "missing_checkpoint_executor")
+                 plan = session.evaluate(facts, plan, benefit) or plan
+         except (RuntimeError, OSError, ValueError, KeyError):
+             req = session and (session.need or getattr(session, "move", None))
+@@ -413,12 +436,14 @@
+             job=self.manager.job_name,
+             **asdict(plan),
+             original=list(hosts),
+-            mode="plan_only",
++            mode="managed" if self.executor else "plan_only",
+         )
+         key["target"] = list(plan.target)
+         approval = getattr(self.capacity, "approval", None)
+         if approval is not None:
+             key["request"] = approval["request"]
++        elif self.executor and session.need and plan.scope == "pilot_dp_group":
++            key["request"] = session.need.request_id
+         elif (
+             session
+             and session.need
+@@ -514,3 +539,5 @@
+         atomic_json(self.path, self.pending)
+         self.previous = self.pending
+         self.pending = None
++        if self.executor:
++            self.executor.dispatch()
+diff --git a/adapters/coordination.py b/adapters/coordination.py
+--- a/adapters/coordination.py
++++ b/adapters/coordination.py
+@@ -13,6 +13,8 @@
+ 
+ class Coordination:
+     def __init__(self, planner, port: CapacityPort, job_id, *, budget_ms, profile=None):
++        if getattr(planner, "executor", None) is not None:
++            raise ValueError("manager already has an execution owner")
+         self.planner = planner
+         self.port = port
+         self.job_id = str(job_id)
+@@ -23,6 +25,8 @@
+         self.hold = None
+         self.checkpoints = None
+         self.activated = False
++        self.proof = None
++        self.read_dp = self.restart = None
+         self.origin = None
+         self.origin_exits = None
+         self.needs_replay = False
+@@ -42,11 +46,80 @@
+ 
+     def bind_checkpoint(self, retire, launch):
+         """Explicit opt-in. Bind while all original workers are still registered."""
+-        if self.need or self.hold or getattr(self, "move", None) or self.activated:
++        if (
++            self.need
++            or self.hold
++            or getattr(self, "move", None)
++            or self.activated
++            or getattr(self.planner, "executor", None) is self
++        ):
+             raise ValueError("cannot change executor during handoff")
+         self.checkpoints = CheckpointRestart(self.planner, retire, launch)
+ 
++    def enable_execution(self, *, read_dp=None, restart=None):
++        """Opt into execution by the manager's existing publish loop.
++
++        A site supplies mechanisms, never the decision or a target host.
++        restart is the compact replicated-worker launcher for optional moves.
++        """
++        p = self.planner
++        if (
++            p.capacity is not self
++            or p.executor
++            or self.activated
++            or self.hold
++            or (p.root / "hold.json").exists()
++        ):
++            raise ValueError("execution owner unavailable")
++        callbacks = [f for f in (read_dp, restart) if f is not None]
++        if (
++            not (self.checkpoints or callbacks)
++            or not all(map(callable, callbacks))
++            or (restart is not None and self.checkpoints)
++        ):
++            raise ValueError("invalid runtime binding")
++        self.read_dp, self.restart = read_dp, restart
++        p.executor = self
++
++    def dispatch(self):
++        """Consume the current publication once. WAIT and CONTINUE are observations."""
++        p = self.planner
++        plan = p.previous
++        if not plan or plan["action"] in (Action.CONTINUE, Action.WAIT):
++            return
++        if (
++            self.hold
++            or self.activated
++            or p.capacity is not self
++            or p.executor is not self
++            or p.dirty
++            or p.pending
++            or plan["mode"] != "managed"
++            or plan["job"] != p.manager.job_name
++            or any(plan.get(k) != v for k, v in p.inbox.binding.items())
++            or json.loads(p.path.read_text()) != plan
++            or (p.root / "hold.json").exists()
++        ):
++            raise ValueError("stale or already consumed plan")
++        if plan["scope"] == "pilot_dp_group":
++            if (
++                not self.read_dp
++                or not self.need
++                or plan.get("request") != self.need.request_id
++            ):
++                raise ValueError("unbound DP execution")
++            activation = self.activate_dp(plan)
++            if not activation:
++                raise ValueError("unconfirmed DP placement")
++            self.proof = self.run_dp(activation, self.read_dp)
++        elif getattr(self, "approval", None):
++            self.proof = self.handover(plan, self.restart)
++        else:
++            self.proof = self.execute_checkpoint(plan)
++
+     def close(self):
++        if getattr(self.planner, "executor", None) is self:
++            self.planner.executor = None
+         self.queue.shutdown(wait=True, cancel_futures=True)
+ 
+     def record(self, event, **kw):
+@@ -445,25 +518,49 @@
+         elif self.delivery["status"] != "DELIVERED":
+             return None
+         claim(p.root, self.need.request_id, plan)
+-        if p.dp.observe(dict(self.delivery, **p.inbox.binding)) != "ACTIVATE_DP":
+-            raise ValueError("DP declined grant")
+-        activation = p.dp.plan
+-        if [activation["rank_to_host"][str(r)] for r in activation["members"]] != list(
+-            plan["target"]
+-        ):
+-            raise ValueError("CM and DP disagree on placement")
+-        self.record("activate", plan=activation)
+-        self.activated = True
+-        return activation
++        try:
++            if p.dp.observe(dict(self.delivery, **p.inbox.binding)) != "ACTIVATE_DP":
++                raise ValueError("DP declined grant")
++            activation = p.dp.plan
++            if [
++                activation["rank_to_host"][str(r)] for r in activation["members"]
++            ] != list(plan["target"]):
++                raise ValueError("CM and DP disagree on placement")
++            self.record("activate", plan=activation)
++            self.activated = True
++            return activation
++        except Exception:
++            self.escalate(
++                "invalid_dp_activation", self.need, self.delivery, self.need.update
++            )
++            raise
+ 
+     def run_dp(self, activation, read):
+         """Use the existing FTCCL file actuator and validate both old and new epochs."""
+         from cluster_manager.runtime.sop import atomic_json
+ 
+         dp = self.planner.dp
+-        if not activation or activation != dp.plan or dp.phase != "ACTIVATING":
++        if (
++            self.hold
++            or (self.planner.root / "hold.json").exists()
++            or not self.activated
++            or not activation
++            or activation != dp.plan
++            or dp.phase != "ACTIVATING"
++            or activation["request"] != self.need.request_id
++            or self.planner.inbox.binding
++            != dict(attempt=self.need.attempt, epoch=self.need.epoch)
++        ):
+             raise ValueError("no authorized activation")
+-        atomic_json(self.planner.root / "plan.json", activation)
++        try:
++            if activation["mode"] == "replace":
++                self.port.reconcile(self.need, self.delivery["allocation"])
++            atomic_json(self.planner.root / "plan.json", activation)
++        except Exception:
++            self.escalate(
++                "dp_dispatch_unconfirmed", self.need, self.delivery, self.need.update
++            )
++            raise
+         try:
+             dp.observe(read("first_commit.json"))
+             if not dp.first_commit:
+@@ -478,6 +575,7 @@
+             else:
+                 reply = self.port.acknowledge(dp.plan)
+             self.record("verified", reply=reply, first=dp.first_commit)
++            return dp.first_commit
+         except Exception as exc:
+             reason = (
+                 "unconfirmed_completion"
+diff --git a/adapters/sharing.py b/adapters/sharing.py
+--- a/adapters/sharing.py
++++ b/adapters/sharing.py
+@@ -224,7 +224,7 @@
+         try:
+             self.port.reconcile(req, self.grant["allocation"])
+             self.activated = True
+-            self._execute_handover(req, approval, restart)
++            return self._execute_handover(req, approval, restart)
+         except Exception:
+             self.escalate(
+                 "handover_interrupted", req, self.grant, approval["from_step"]
+@@ -243,9 +243,10 @@
+         )
+         self.record("activate", plan=activation)
+         if self.checkpoints:
+-            self.record("resumed", proof=self.checkpoints.run(activation))
++            proof = self.checkpoints.run(activation)
++            self.record("resumed", proof=proof)
+         else:
+-            self._verify_replicas(req, activation, restart)
++            proof = self._verify_replicas(req, activation, restart)
+         ack = dict(
+             request=req.request_id,
+             mode="replace",
+@@ -258,16 +259,19 @@
+             node=self.source,
+             kept=self.port.release(req, self.source, list(distinct(target))),
+         )
++        return proof
+ 
+     def _verify_replicas(self, req, activation, restart):
+         target = activation["hosts"]
+-        proofs = restart(activation)
++        proofs = list(restart(dict(activation, hosts=list(target))))
+         if (
+             sorted(x["rank"] for x in proofs) != list(range(len(target)))
+             or len({x["state"] for x in proofs}) != 1
+             or len({x["gradient"] for x in proofs}) != 1
+             or any(
+-                x["step"] != activation["checkpoint"] + 1
++                not x["state"]
++                or not x["gradient"]
++                or x["step"] != activation["checkpoint"] + 1
+                 or x["host"] != target[x["rank"]]
+                 or any(
+                     x[k] != activation[k]
+@@ -281,3 +285,9 @@
+             )
+             raise ValueError("missing or inconsistent first step")
+         self.record("resumed", proofs=proofs)
++        return dict(
++            request=req.request_id,
++            epoch=activation["epoch"],
++            first=proofs[0]["step"],
++            hosts=target,
++        )
+diff --git a/rigid.py b/rigid.py
+--- a/rigid.py
++++ b/rigid.py
+@@ -193,6 +193,7 @@
+ 
+     try:
+         session.bind_checkpoint(retire, launch)
++        session.enable_execution()
+         failed = hosts[-1]
+         fault_ns = time.monotonic_ns()
+         exited = dict(p.view.instances[15], **p.inbox.binding, rank=15)
+@@ -225,11 +226,11 @@
+             plan = _tick(m)
+             if session.hold:
+                 raise RuntimeError(session.hold)
+-            if plan["action"] == "REPLACE" and session.delivery:
++            if session.proof:
+                 break
+         else:
+             raise TimeoutError("mandatory request")
+-        proof = session.execute_checkpoint(plan)
++        proof = session.proof
+         allocation = sorted(set(proof["hosts"]))
+         native = port.reconcile(session.need, allocation)
+         review = _inspect(failed)
+diff --git a/tests/cm_live.py b/tests/cm_live.py
+--- a/tests/cm_live.py
++++ b/tests/cm_live.py
+@@ -152,6 +152,12 @@
+     p = m.ctx.sop_planner
+     tcp = b is None
+     try:
++        if not tcp:
++            session.enable_execution(
++                read_dp=lambda name: read(
++                    name, init.get("handoff_s") if name == "first_commit.json" else None
++                )
++            )
+         saved = exited = False
+         while time.monotonic() < deadline:
+             if tcp and not saved and (root / "saved.json").exists():
+@@ -183,25 +189,11 @@
+                 if p.updated == init["updates"]:
+                     session.record("complete", action=plan["action"])
+                     return
+-            else:
+-                activation = session.activate_dp(plan)
+-                if activation:
+-                    session.run_dp(
+-                        activation,
+-                        lambda name: read(
+-                            name,
+-                            (
+-                                init.get("handoff_s")
+-                                if name == "first_commit.json"
+-                                else None
+-                            ),
+-                        ),
+-                    )
+-                    if not session.hold:
+-                        m.ctx.node_pool_proxy.reconcile(plan["target"])
+-                    return
+-                if session.hold:
+-                    return
++            elif session.proof:
++                m.ctx.node_pool_proxy.reconcile(plan["target"])
++                return
++            elif session.hold:
++                return
+         raise TimeoutError("CM progress")
+     finally:
+         session.close()
+diff --git a/tests/pair_driver.py b/tests/pair_driver.py
+--- a/tests/pair_driver.py
++++ b/tests/pair_driver.py
+@@ -1,5 +1,6 @@
+ """CM process for A. C runs the shared Q3.1 CM process."""
+ 
++import json
+ import time
+ from cm_live import (
+     root,
+@@ -48,6 +49,10 @@
+     procs = spawn(root)
+ 
+     def restart(activation):
++        checkpoint = activation["checkpoint"]
++        saved = obs.updates[0][checkpoint]["state"]
++        if not saved or saved != obs.updates[1][checkpoint]["state"]:
++            raise ValueError("inconsistent checkpoint state")
+         emit(root / "retire.json", activation)
+         old = joined(root, procs)
+         if old[0]["step"] < activation["checkpoint"]:
+@@ -55,11 +60,23 @@
+         session.record("retired", last=old)
+         procs[:] = launch_new(root, activation, init["updates"])
+         proofs = wait(root / "next", procs, "proof")
+-        if any(x["pid"] != proc.pid for x, proc in zip(proofs, procs)):
+-            raise ValueError("foreign generation")
++        for rank, (proof, proc) in enumerate(zip(proofs, procs)):
++            with (root / "next" / f"worker-{rank}.jsonl").open() as stream:
++                loaded = json.loads(stream.readline())
++            if (
++                loaded["event"] != "restored"
++                or loaded["rank"] != rank
++                or loaded["worker_pid"] != proc.pid
++                or proof["pid"] != proc.pid
++                or loaded["host"] != activation["hosts"][rank]
++                or loaded["step"] != checkpoint
++                or loaded["state"] != saved
++            ):
++                raise ValueError("unverified checkpoint load")
+         return proofs
+ 
+     try:
++        session.enable_execution(restart=restart)
+         saved = 0
+         emit(root / "manager.json", dict(job=init["job"]))
+         end = time.monotonic() + 140
+@@ -92,13 +109,10 @@
+             if cmd not in (JobCommand.NONE, JobCommand.PUBLISH_PLAN):
+                 raise RuntimeError(str(cmd))
+             m._execute(cmd)
+-            if (
+-                session.grant
+-                and p.previous
+-                and p.previous["reason"] == "earlier_completion"
+-            ):
+-                session.handover(p.previous, restart)
+-                m.ctx.node_pool_proxy.reconcile(p.previous["target"])
++            if session.hold:
++                raise RuntimeError(session.hold)
++            if session.proof:
++                m.ctx.node_pool_proxy.reconcile(session.proof["hosts"])
+                 last = joined(root / "next", procs)
+                 session.record("complete", epoch=1, step=last[0]["step"])
+                 return

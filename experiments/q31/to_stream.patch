@@ -1,0 +1,131 @@
+diff --git a/adapters/cm.py b/adapters/cm.py
+--- a/adapters/cm.py
++++ b/adapters/cm.py
+@@ -44,7 +44,10 @@
+     def poll(self, bus):
+         if self.closed or time.monotonic() < self.next_poll:
+             return
+-        super().poll(bus)
++        # Read watermarks first, then consume their underlying receipts.
++        # Publish them last so registrations and steps are visible before
++        # coverage is evaluated, even when a writer advances mid-poll.
++        observations = []
+         for path in (self.root / "observations").glob("*.jsonl"):
+             try:
+                 for raw in self.lines(path):
+@@ -56,12 +59,16 @@
+                         or row.get("kind") not in ("step_observation", "input_gap")
+                     ):
+                         raise ValueError("bad observation")
+-                    bus.publish(Event(EventType.RECOVERY_EVIDENCE, row))
++                    observations.append(Event(EventType.RECOVERY_EVIDENCE, row))
+             except (OSError, ValueError):
+                 # Only this writer's negative evidence is no longer usable.
+                 for r, item in list(self.coverage.reports.items()):
+                     if item["instance"] == path.stem:
+                         del self.coverage.reports[r]
++                observations = [e for e in observations if e.payload["instance"] != path.stem]
++        super().poll(bus)
++        for event in observations:
++            bus.publish(event)
+ 
+     def receive(self, event):
+         m = event.payload
+diff --git a/adapters/sharing.py b/adapters/sharing.py
+--- a/adapters/sharing.py
++++ b/adapters/sharing.py
+@@ -20,6 +20,8 @@
+         self.grant = None
+         self.approval = None
+ 
++    receiving = None
++
+     def price_delay(self, quote):
+         # A valid unknown ETA can still be priced conditionally at dispatch.
+         # No host, lease or delivery is inferred. Failed/stale ASK never gets here.
+@@ -33,8 +35,39 @@
+             return
+         if not self.move:
+             return super().poll()
++        if self.receiving is not None:
++            # Do not race a native claim with a refresh or cancellation.
++            # The planner keeps consuming evidence until the receipt arrives.
++            if self.receiving.done():
++                receipt = self.receiving.result()
++                self._receive(receipt)
++            return
+         if not self.grant:
+             self.stage = self.port.status(self.move)
++
++    def _receive(self, receipt):
++        if not isinstance(receipt, dict) or receipt.get("request") != self.move.request_id:
++            raise ValueError("missing or foreign delivery")
++        if receipt.get("status") == "NO_CAPACITY":
++            self.receiving = None
++            self.cancel("offer_expired")
++            return
++        host = receipt.get("new_host")
++        if (
++            receipt.get("status") != "DELIVERED"
++            or not isinstance(host, str)
++            or not isinstance(receipt.get("allocation"), (list,tuple))
++            or not all(isinstance(h, str) for h in receipt["allocation"])
++            or not host
++            or host in self.move.retained
++            or sorted(receipt["allocation"])
++            != sorted((*self.move.retained, host))
++        ):
++            raise ValueError("unexpected placement")
++        self.receiving = None
++        self.grant = receipt
++        self.planner.refresh = True
++        self.record("move_delivery", receipt=receipt)
+ 
+     def ask(self, facts, report):
+         if not self.move:
+@@ -66,7 +99,7 @@
+         return offer
+ 
+     def cancel(self, reason):
+-        if not self.move or self.grant:
++        if not self.move or self.grant or self.receiving is not None:
+             return
+         self.port.cancel(self.move)
+         self.record("cancel", request=self.move.request_id, reason=reason)
+@@ -74,7 +107,7 @@
+ 
+     def evaluate(self, facts, plan, benefit):
+         self.approval = None
+-        if self.activated:
++        if self.activated or self.receiving is not None:
+             return
+         if self.hold:
+             return super().evaluate(facts, plan, benefit)
+@@ -134,23 +167,10 @@
+                 self.cancel("stale_or_no_gain")
+                 return super().evaluate(facts, plan, benefit)
+             if self.stage == "OFFER":
+-                receipt = self.port.readback()
+-                if receipt["status"] == "NO_CAPACITY":
+-                    self.cancel("offer_expired")
+-                    return
+-                host = receipt["new_host"]
+-                if (
+-                    receipt["request"] != self.move.request_id
+-                    or receipt["status"] != "DELIVERED"
+-                    or not host
+-                    or host in self.move.retained
+-                    or sorted(receipt["allocation"])
+-                    != sorted((*self.move.retained, host))
+-                ):
+-                    raise ValueError("unexpected placement")
+-                self.grant = receipt
+-                p.refresh = True
+-                self.record("move_delivery", receipt=receipt)
++                if getattr(self.port, "async_readback", False) is True:
++                    self.receiving = self.queue.submit(self.port.readback)
++                else:
++                    self._receive(self.port.readback())
+                 return
+         else:
+             result = super().evaluate(facts, plan, benefit)

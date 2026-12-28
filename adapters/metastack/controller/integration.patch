@@ -1,0 +1,185 @@
+--- a/src/slurmctld/job_mgr.c
++++ b/src/slurmctld/job_mgr.c
+@@ -4422,6 +4422,8 @@
+  *	list_part - global list of partition info
+  *	default_part_loc - pointer to default partition
+  */
++#include "ccld_async.inc"
++
+ #ifdef __METASTACK_OPT_HIGH_THROUGHPUT_SUBMIT_PARALLEL
+ extern int job_allocate(job_desc_msg_t *job_desc, int immediate,
+ 			int will_run, will_run_response_msg_t **resp,
+@@ -4459,6 +4461,11 @@
+ 	xassert(verify_lock(NODE_LOCK, WRITE_LOCK));
+ 	xassert(verify_lock(PART_LOCK, READ_LOCK));
+ #endif
++
++	if (_sop_enabled() && !_sop_admit(job_desc)) {
++		*job_pptr = NULL;
++		return ESLURM_ACCESS_DENIED;
++	}
+ 
+ 	if (sched_update != slurm_conf.last_update) {
+ 		char *tmp_ptr;
+@@ -13955,6 +13962,16 @@
+ 	 */
+ 	if (job_ptr->bit_flags & CRON_JOB)
+ 		return ESLURM_CANNOT_MODIFY_CRON_JOB;
++
++	/* Isolated job-owner mailbox. Not an accounting mutation. The
++	 * shrink path may still have a pending accounting db_index. */
++	if (_sop_enabled() && job_desc->comment) {
++		if (job_ptr->user_id != uid || (strncmp(job_desc->comment,"SOP2:",5) && strncmp(job_desc->comment,"SOP3:",5) && strncmp(job_desc->comment,"ACK2:",5)))
++			return ESLURM_ACCESS_DENIED;
++		info("SOP_ASYNC mailbox job=%u accounting_pending=%d",job_ptr->job_id,
++		     (job_ptr->db_index == NO_VAL64));
++		return _sop_intent(job_ptr,job_desc->comment);
++	}
+ 
+ 	/*
+ 	 * This means we are in the middle of requesting the db_inx from the
+@@ -16016,6 +16033,11 @@
+ 				error_code = ESLURM_INVALID_JOB_ID;
+ 				goto fini;
+ 			}
++			if (_sop_enabled() &&
++			    !_sop_merge_allowed(expand_job_ptr,job_ptr)) {
++				error_code = ESLURM_ACCESS_DENIED;
++				goto fini;
++			}
+ 			if (IS_JOB_SUSPENDED(job_ptr) ||
+ 			    IS_JOB_SUSPENDED(expand_job_ptr)) {
+ 				info("%s: Can not expand %pJ from %pJ, job is suspended",
+@@ -16046,10 +16068,20 @@
+ 			error_code = select_g_job_expand(job_ptr,
+ 							 expand_job_ptr);
+ 			if (error_code == SLURM_SUCCESS) {
++				if (_sop_enabled()) {
++					_sop_merged(expand_job_ptr, job_ptr);
++				}
+ 				_merge_job_licenses(job_ptr, expand_job_ptr);
+ 				FREE_NULL_BITMAP(job_ptr->node_bitmap);
+ 				job_ptr->node_bitmap = orig_job_node_bitmap;
+ 				orig_job_node_bitmap = NULL;
++#ifdef HAVE_FRONT_END
++				if (_sop_enabled()) {
++					/* The expansion clears node_bitmap. Remember which
++					 * node will still need a real epilog acknowledgement. */
++					build_cg_bitmap(job_ptr);
++				}
++#endif
+ 				deallocate_nodes(job_ptr, false, false, false);
+ 				bit_clear_all(job_ptr->node_bitmap);
+ 				job_state_set(job_ptr, (JOB_COMPLETE |
+@@ -17173,6 +17205,10 @@
+ 	job_ptr->db_index = NO_VAL64;
+ 
+ 	jobacct_storage_g_job_start(acct_db_conn, job_ptr);
++	/* No dbd exists to clear the pending index in the private pilot.
++	 * Allow the subsequent native shrink after a verified expansion. */
++	if (_sop_enabled() && _joint() && !slurm_conf.accounting_storage_type)
++		job_ptr->db_index = 0;
+ 
+ 	job_state_unset_flag(job_ptr, JOB_RESIZING);
+ 
+@@ -18094,6 +18126,15 @@
+ 		error("%s: %pJ epilog error on %s",
+ 		      __func__, job_ptr, job_ptr->batch_host);
+ 
++	/* The resize can clear the flag before the zero-node donor's
++	 * epilog arrives. The saved completion bitmap still belongs to it. */
++	if (_sop_enabled() && _sop_donor(job_ptr->job_id) &&
++	    job_ptr->total_nodes == 0 && job_ptr->node_bitmap_cg &&
++	    bit_set_count(job_ptr->node_bitmap_cg) == 1 && !return_code &&
++	    job_ptr->front_end_ptr && job_ptr->front_end_ptr->job_cnt_comp &&
++	    !IS_JOB_COMPLETING(job_ptr))
++		job_state_set_flag(job_ptr,JOB_COMPLETING);
++
+ 	if (job_ptr->front_end_ptr && IS_JOB_COMPLETING(job_ptr)) {
+ 		front_end_record_t *front_end_ptr = job_ptr->front_end_ptr;
+ 		if (front_end_ptr->job_cnt_comp)
+@@ -18107,6 +18148,34 @@
+ 	}
+ 
+ 	if ((job_ptr->total_nodes == 0) && IS_JOB_COMPLETING(job_ptr)) {
++		if (_sop_enabled() && _sop_donor(job_ptr->job_id) &&
++		    job_ptr->node_bitmap_cg && !return_code) {
++			sop_req_t *req = _sop_donor(job_ptr->job_id);
++			node_record_t *transferred = req->slot;
++			job_record_t *owner = find_job_record(req->jid);
++			/* The donor is zero-sized. Complete its pending bit once,
++			 * without removing the new owner's active allocation. */
++			if (transferred && owner && IS_JOB_RUNNING(owner) &&
++			    owner->node_bitmap && transferred->run_job_cnt &&
++			    transferred->comp_job_cnt &&
++			    bit_test(owner->node_bitmap, transferred->index) &&
++			    bit_test(job_ptr->node_bitmap_cg, transferred->index)) {
++#ifdef __METASTACK_OPT_HIGH_THROUGHPUT_EPILOG_PARALLEL
++				make_node_idle(transferred,job_ptr,false,0);
++#else
++				make_node_idle(transferred,job_ptr);
++#endif
++				if (!bit_set_count(job_ptr->node_bitmap_cg)) {
++					job_state_unset_flag(job_ptr, JOB_COMPLETING);
++					FREE_NULL_BITMAP(job_ptr->node_bitmap_cg);
++				}
++				if (!transferred->comp_job_cnt && transferred->run_job_cnt == 1)
++                     _sop_delivered(req);
++                info("SOP_ASYNC epilog owner=%u donor=%u node=%s active=%u completing=%u",
++				     owner->job_id,job_id,transferred->name,
++				     transferred->run_job_cnt,transferred->comp_job_cnt);
++			}
++		}
+ 		/*
+ 		 * Job resources moved into another job and
+ 		 * tasks already killed
+--- a/src/slurmctld/node_scheduler.c
++++ b/src/slurmctld/node_scheduler.c
+@@ -361,6 +361,13 @@
+ 
+ 	node_mgr_make_node_blocked(job_ptr, false);
+ 
++#ifdef HAVE_FRONT_END
++	extern bool ccld_async_transferred(job_record_t *job);
++	if (ccld_async_transferred(job_ptr)) {
++		info("SOP_ASYNC selection_already_transferred donor=%u",
++		     job_ptr->job_id);
++	} else
++#endif
+ 	if (select_g_job_fini(job_ptr) != SLURM_SUCCESS)
+ 		error("select_g_job_fini(%pJ): %m", job_ptr);
+ 
+--- a/src/slurmctld/node_mgr.c
++++ b/src/slurmctld/node_mgr.c
+@@ -1972,6 +1972,14 @@
+ 	char *old_node_reason = NULL;
+ #endif
+ 
++	/* Test-only admin protocol. Native availability is checked separately. */
++    if (update_node_msg->comment && getenv("CCLD_ARBITRATION")) {
++        extern int ccld_node_command(update_node_msg_t *msg);
++        int rc = ccld_node_command(update_node_msg);
++        if (rc != -1)
++            return rc;
++    }
++
+ 	if (update_node_msg->node_names == NULL ) {
+ 		info("%s: invalid node name", __func__);
+ 		return ESLURM_INVALID_NODE_NAME;
+--- a/src/slurmctld/controller.c
++++ b/src/slurmctld/controller.c
+@@ -2880,6 +2880,14 @@
+ 		now = time(NULL);
+ 		START_TIMER;
+ 
++        /* Expire untouched leases and waiting requests even without another arrival. */
++        if (getenv("CCLD_ARBITRATION") && !slurmctld_config.shutdown_time) {
++            extern void ccld_async_tick(void);
++            lock_slurmctld(job_write_lock);
++            ccld_async_tick();
++            unlock_slurmctld(job_write_lock);
++        }
++
+ 		if (slurm_conf.slurmctld_debug <= 3)
+ 			no_resp_msg_interval = 300;
+ 		else if (slurm_conf.slurmctld_debug == 4)

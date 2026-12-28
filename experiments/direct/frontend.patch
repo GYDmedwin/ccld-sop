@@ -1,0 +1,19 @@
+--- a/src/stepmgr/stepmgr.c
++++ b/src/stepmgr/stepmgr.c
+@@ -4645,6 +4645,16 @@
+ 
+ 	if (step_ptr->state != JOB_RUNNING)
+ 		return 0;
++#ifdef HAVE_FRONT_END
++	/* A front-end batch step runs on the service host. Without a compute
++	 * bitmap it cannot be running on the node being removed. */
++	if (step_ptr->step_id.step_id == SLURM_BATCH_SCRIPT &&
++	    !step_ptr->step_node_bitmap) {
++		info("DIRECT_BATCH retained front-end batch on %pJ",
++		     step_ptr->job_ptr);
++		return 0;
++	}
++#endif
+ 	if (!bit_test(step_ptr->step_node_bitmap, bit_position))
+ 		return 0;
+ 

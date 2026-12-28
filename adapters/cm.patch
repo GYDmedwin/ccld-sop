@@ -1,0 +1,432 @@
+--- a/cluster_manager/controller/distributed_job_manager.py
++++ b/cluster_manager/controller/distributed_job_manager.py
+@@ -1,5 +1,6 @@
+ # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
++# Modified by the CCL-D SOP project for opt-in Q2 recovery planning.
+ # cluster_manager/controller/distributed_job_manager.py
+ import time
+ import os
+@@ -91,8 +92,14 @@
+             self.ctx.node_pool_proxy.stop_monitor()
+ 
+         sop_dir = os.environ.get("CCLD_SOP_DIR")
++        planner_mode = os.environ.get("CCLD_SOP_Q2", "")
++        if planner_mode and (planner_mode != "plan" or not sop_dir):
++            raise ValueError("Q2 requires CCLD_SOP_Q2=plan and CCLD_SOP_DIR")
+         if sop_dir:
+-            from cluster_manager.runtime.sop_io import Inbox
++            if planner_mode:
++                from adapters.cm import DecisionInbox as Inbox, Planner
++            else:
++                from cluster_manager.runtime.sop_io import Inbox
+             inbox = Inbox(sop_dir, self.job_name)
+         node_pool = NodePool(self.workspace_dir, self.hostfile)
+         node_pool_proxy = NodePoolProxy(node_pool, self.event_bus, slurm_mgr=self.slurm_mgr)
+@@ -100,6 +107,8 @@
+         self.ctx = RuntimeContext(self.runtime_args, node_pool_proxy)
+         if sop_dir:
+             self.ctx.sop_inbox = inbox
++            if planner_mode:
++                self.ctx.sop_planner = Planner(self)
+         self.state_machine = JobStateMachine(self.ctx)
+         self.log_monitor = LogMonitor(
+             self.event_bus,
+@@ -148,6 +157,15 @@
+         if inbox:
+             inbox.poll(self.event_bus)
+         event = self.event_bus.get_event(timeout=0.15 if inbox else 1)
++        planner = getattr(self.ctx, "sop_planner", None)
++        if planner and self.ctx.run_state in (RunState.RUNNING, RunState.PENDING):
++            # Evaluate once for this batch. Preserve the existing boot path.
++            while event is not None:
++                cmd = self.state_machine.on_event(event)
++                if cmd != JobCommand.NONE:
++                    return cmd
++                event = self.event_bus.get_event_nowait()
++            return planner.evaluate()
+         if event is not None:
+             return self.state_machine.on_event(event)
+         return self.state_machine.next_action()
+@@ -190,6 +208,9 @@
+         """执行单个命令。sync 命令返回下一命令，async 命令返回 NONE"""
+ 
+         # --- sync 命令：执行后反馈状态机，返回下一命令 ---
++        if cmd == JobCommand.PUBLISH_PLAN:
++            self.ctx.sop_planner.publish()
++            return JobCommand.NONE
+         if cmd == JobCommand.START_TRAINING:
+             return self._start_training()
+         if cmd == JobCommand.STOP_TRAINING:
+--- a/cluster_manager/runtime/job_state_machine.py
++++ b/cluster_manager/runtime/job_state_machine.py
+@@ -1,5 +1,6 @@
+ # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
++# Modified by the CCL-D SOP project for opt-in Q2 recovery planning.
+ # cluster_manager/runtime/job_state_machine.py
+ from enum import Enum, auto
+ from datetime import datetime
+@@ -25,6 +26,7 @@
+     SBATCH_QUEUE = auto()
+     START_LOG_MONITOR = auto()
+     NONE = auto()
++    PUBLISH_PLAN = auto()
+ 
+ 
+ class Signal(Enum):
+@@ -139,6 +141,9 @@
+         logger.info(f"[on_event] type={event.type}, payload={event.payload}")
+         inbox = getattr(self.ctx, "sop_inbox", None)
+         if inbox is not None:
++            planner = getattr(self.ctx, "sop_planner", None)
++            if planner is not None and not inbox.accepts(event):
++                return JobCommand.NONE
+             # Observations have no side effects on the allocation. One action
+             # owner only. The separate, guarded DP pilot owns its policy.
+             try:
+@@ -154,6 +159,8 @@
+                     self.ctx.node_pool_proxy.add_current_snapshot_param(**facts)
+             except OSError as exc:
+                 logger.warning("Runtime evidence I/O failed: %s", exc)
++            if planner is not None and planner.handle(event):
++                return JobCommand.NONE
+             if event.type == EventType.RECOVERY_EVIDENCE:
+                 return JobCommand.NONE
+         if (event.type == EventType.LOG_MONITOR and
+--- a/cluster_manager/runtime/step_receipt.py
++++ b/cluster_manager/runtime/step_receipt.py
+@@ -1,3 +1,4 @@
++# Modified by the CCL-D SOP project for opt-in step observation.
+ """Optional Megatron host-side evidence. No collective, tensor copy or device fence."""
+ 
+ from functools import lru_cache, wraps
+@@ -18,11 +19,12 @@
+ 
+ 
+ _failed = False
++_observer = None
+ 
+ 
+ def report_step(iteration, skipped_iter, consumed_samples):
+     """One call after train_step and counters, including skipped optimizer updates."""
+-    global _failed
++    global _failed, _observer
+     if _failed:
+         return
+     try:
+@@ -36,6 +38,17 @@
+             or type(consumed_samples) is not int
+         ):
+             raise ValueError("unsupported step counters")
++        if _observer is None and os.getenv("CCLD_SOP_Q2") == "plan":
++            try:
++                from adapters.observation import StepReporter
++                observer = StepReporter(path, meta, max(1, int(os.getenv("INTERVAL_MONITOR", "60"))))
++                observer.start()
++                _observer = observer
++            except (ImportError, RuntimeError, OSError, ValueError) as exc:
++                print(f"SOP observation unavailable: {exc}", file=sys.stderr, flush=True)
++                _observer = False
++        if _observer:
++            _observer.latest = iteration
+         row = dict(
+             meta,
+             iteration=iteration,
+@@ -47,6 +60,8 @@
+     except (OSError, ValueError, TypeError, KeyError) as exc:
+         # Losing optional telemetry cannot authorize recovery or abort training.
+         _failed = True
++        if _observer:
++            _observer.fail()
+         print(f"SOP step receipts disabled: {exc}", file=sys.stderr, flush=True)
+ 
+ 
+--- a/cluster_manager/runtime/sop_cli.py
++++ b/cluster_manager/runtime/sop_cli.py
+@@ -1,3 +1,4 @@
++# Modified by the CCL-D SOP project to timestamp supervised starts.
+ """Launch-time domain description, per-rank supervisor and local observer."""
+ 
+ import argparse
+@@ -96,6 +97,7 @@
+     planned = False
+     with (root / "events" / (instance + ".jsonl")).open("x", buffering=1) as out:
+         env = os.environ.copy()
++        env["CCLD_SOP_INSTANCE"] = instance
+         env.pop("CCLD_SOP_RECEIPT", None)
+         if config.get("step_receipts"):
+             env["CCLD_SOP_RECEIPT"] = json.dumps(
+@@ -128,7 +130,10 @@
+         def emit(kind, **extra):
+             print(
+                 json.dumps(
+-                    dict(identity, kind=kind, observed_ns=time.time_ns(), **extra)
++                    dict(
++                        identity, kind=kind, observed_ns=time.time_ns(),
++                        observed_mono_ns=time.monotonic_ns(), **extra
++                    )
+                 ),
+                 file=out,
+                 flush=True,
+@@ -168,14 +173,25 @@
+             bus.publish(Event(EventType.LOG_MONITOR, dict(parsed, **inbox.binding)))
+ 
+ 
+-def observe(root, once):
+-    inbox = Inbox(root, json.loads((root / "manifest.json").read_text())["job"])
++def observe(root, once, anomalies=False):
++    job = json.loads((root / "manifest.json").read_text())["job"]
++    if anomalies:
++        from dataclasses import asdict
++        from adapters.runtime import RuntimeInbox
++        inbox = RuntimeInbox(root, job, local_hardware=not once)
++    else:
++        inbox = Inbox(root, job)
+     bus = EventBus()
+     while True:
+         read_training(inbox, bus)
+         inbox.poll(bus)
+         while (event := bus.get_event_nowait()) is not None:
+             inbox.receive(event)
++        if anomalies and any(root.glob("transport-*.jsonl")):
++            inbox.poll_transport()
++        if anomalies:
++            for event in inbox.take_anomalies():
++                print(json.dumps(asdict(event)), flush=True)
+         if once:
+ 
+             def more(path, offset):
+@@ -186,8 +202,9 @@
+                     return stream.readline().endswith(b"\n")
+ 
+             if not any(more(path, pos) for path, pos in inbox.offsets.items()):
+-                inbox.save()
+-                print(json.dumps(inbox.view.status(), indent=2))
++                if not anomalies:
++                    inbox.save()
++                    print(json.dumps(inbox.view.status(), indent=2))
+                 return
+             inbox.next_poll = 0
+         else:
+@@ -221,6 +238,8 @@
+     obs = commands.add_parser("observe")
+     obs.add_argument("directory", type=Path)
+     obs.add_argument("--once", action="store_true")
++    obs.add_argument("--anomalies", action="store_true",
++                     help="Export runtime evidence only, without starting a job planner")
+     args = parser.parse_args()
+     if args.mode == "init":
+         if args.resume_step is not None and (
+@@ -231,7 +250,7 @@
+             )
+         initialize(args)
+     elif args.mode == "observe":
+-        observe(args.directory, args.once)
++        observe(args.directory, args.once, args.anomalies)
+     else:
+         if not args.command:
+             parser.error("supervise requires a worker command")
+--- a/cluster_manager/runtime/sop.py
++++ b/cluster_manager/runtime/sop.py
+@@ -1,3 +1,4 @@
++# Modified by the CCL-D SOP project to expose validated communication observations.
+ """Per-attempt runtime evidence. Only the job manager may select an action."""
+ 
+ from collections import OrderedDict
+@@ -48,6 +49,7 @@
+         self.stream_losses = set()
+         self.skews = OrderedDict()
+         self.last_slow = self.last_comm = None
++        self.communication = None
+         self.iteration = self.updated = self.saved = self.loaded = None
+         self.consumed = self.first_after_load = None
+         self.first_commit = None
+@@ -70,6 +72,12 @@
+             if touched.intersection(group)
+         ]
+ 
++    @staticmethod
++    def operation_key(event):
++        # A collective has a shared operation number. Opposite native sends
++        # can reuse a local number, and their receivers can number them differently.
++        return (event["comm_hash"], *event.get("pair", (event["op_count"],)))
++
+     def _comm(self, msg):
+         comm, op = msg.get("comm_hash"), msg.get("op_count")
+         if msg.get("category") == "rank_liveness" and op is None:
+@@ -79,13 +87,31 @@
+         if not isinstance(comm, str) or not comm or type(op) is not int or op < 0:
+             self.unavailable.add("incomplete_operation")
+             return
+-        key = (comm, op)
+         kind = msg["kind"]
++        identity = dict(kind=kind, comm_hash=comm, op_count=op)
++        entry_pair = msg.get("category") == "entry_timing" and msg.get("api") == "P2P"
++        if entry_pair or msg.get("group") == "native_p2p":
++            src, dst, seq = (msg.get(k) for k in ("send_local", "recv_local", "pair_ordinal"))
++            if entry_pair and type(src) is int and src in (0, 1):
++                dst = 1 - src
++            members = msg.get("comm_members")
++            size = len(members) if isinstance(members, list) else self.world
++            if not (
++                type(src) is type(dst) is type(seq) is int
++                and 0 <= src < size and 0 <= dst < size and src != dst and seq > 0
++            ):
++                self.unavailable.add("incomplete_operation")
++                return
++            identity["pair"] = (src, dst, seq)
++        key = self.operation_key(identity)
+         if kind == "resolved":
+             self.alerts.pop(key, None)
+             self.closed[key] = True
+             if len(self.closed) > 2048:
+                 self.closed.popitem(last=False)
++            return identity
++        if kind in ("H1", "H2", "H3") and msg.get("observed_after_completion") is True:
++            # A retrospective attribution cannot open or clear a live wait.
+             return
+         if key in self.closed and msg.get("category") != "entry_timing":
+             return
+@@ -128,9 +154,7 @@
+             if source == "communicator_map":
+                 source = "conflict"
+         event = dict(
+-            kind=kind,
+-            comm_hash=comm,
+-            op_count=op,
++            **identity,
+             global_roots=roots,
+             parallel_domain=axis,
+             domain_source=source,
+@@ -174,8 +198,13 @@
+             key = (comm, direction, ordinal)
+             if kind == "entry_joined":
+                 self.pair_waits.pop(key, None)
+-                return
++                self.closed[key] = True
++                if len(self.closed) > 2048:
++                    self.closed.popitem(last=False)
++                return event
+             if kind in ("entry_wait", "entry_interrupted"):
++                if key in self.closed:
++                    return
+                 self.pair_waits[key] = event
+             if kind == "entry_skew":
+                 if not (
+@@ -186,7 +215,7 @@
+                 self.skews[key] = event
+                 if len(self.skews) > 256:
+                     self.skews.popitem(last=False)
+-            return
++            return event
+         for field in (
+             "root_kind",
+             "attribution_status",
+@@ -211,6 +240,7 @@
+             self.alerts[key] = event
+         if axis == "unknown":
+             self.unavailable.add("domain_unverified")
++        return event
+ 
+     def _process(self, msg):
+         rank, pid, ident = msg["rank"], msg["pid"], msg["instance"]
+@@ -307,6 +337,7 @@
+         return None
+ 
+     def observe(self, msg):
++        self.communication = None
+         if (
+             msg.get("attempt") != self.attempt
+             or type(msg.get("epoch")) is not int
+@@ -341,16 +372,18 @@
+             "detected",
+             "undetermined",
+         ):
+-            self._comm(msg)
++            self.communication = self._comm(msg)
+         if self.steps:
+             self.steps.advance(self.loaded)
+             self.first_after_load = self.steps.first_after_load
+ 
+-    def skew_intervals(self):
++    def skew_intervals(self, samples=None):
+         """Reorder bounded evidence by host clock, including late batches of earlier calls."""
+         intervals = []
+         end = None
+-        for e in sorted(self.skews.values(), key=lambda r: r["first_mono_ns"]):
++        if samples is None:
++            samples = self.skews.values()
++        for e in sorted(samples, key=lambda r: r["first_mono_ns"]):
+             if end is None or e["first_mono_ns"] > end:
+                 intervals.append([])
+             intervals[-1].append(e)
+--- a/cluster_manager/runtime/transport_health.py
++++ b/cluster_manager/runtime/transport_health.py
+@@ -1,3 +1,4 @@
++# Modified by the CCL-D SOP project to report transport symptoms before delivery.
+ """Observation only. Two-rank DP, one constant gradient bucket per update.
+ Transfer receipts never imply hardware attribution or permission to roll back.
+ """
+@@ -48,6 +49,9 @@
+                             self.invalid = True
+                             continue
+                         self.add(kind, row)
++                        if (kind == "transport" and hasattr(inbox, "runtime_events")
++                                and row.get("event") in ("rx_cq_error", "boundary_switch", "failed")):
++                            inbox.runtime_events.transport(row)
+                     except (KeyError, TypeError, ValueError):
+                         self.invalid = True
+         try:
+--- a/cluster_manager/node_management/recovery_channel.py
++++ b/cluster_manager/node_management/recovery_channel.py
+@@ -1,5 +1,6 @@
+ """SlurmMgr adapter for the isolated, single-epoch select/linear pilot."""
+ import re
++import subprocess
+ import time
+ from cluster_manager.runtime.recovery_policy import require
+ 
+@@ -42,6 +43,15 @@
+                 ('window_ms','full_us','degraded_us','cold_ms','switch_ms','max_wait_ms'))
+         self.s.run('scontrol','update','JobId='+self.job,'Comment='+body)
+         self.sent = nonce
++
++    @staticmethod
++    def decline_reason(words):
++        # Older controllers put "none" or a former offer name in this slot.
++        if len(words)==3 and words[0]=='NO_CAPACITY' and words[2].startswith('why-'):
++            reason=words[2][4:]
++            require(re.fullmatch(r'[a-z_]{1,32}',reason), 'invalid terminal reason')
++            return reason
++        return None
+ 
+     def readback(self):
+         require(self.sent, 'no outstanding intent')
+@@ -92,9 +102,11 @@
+                 break
+             require(time.monotonic()<deadline,'resource still completing; block activation')
+             time.sleep(.075)
++        why=self.decline_reason(words)
+         return dict(kind='delivery', status=status, request=self.sent, donor=donor,
+                     new_host=node, allocation=sorted(expected), job_receipt=actual,node_states=states,
+-                    gres={x['NodeName']:x['GresUsed'].split('(')[0] for x in record})
++                    gres={x['NodeName']:x['GresUsed'].split('(')[0] for x in record},
++                    **({'site_reason':why} if why else {}))
+ 
+     def acknowledge(self,plan):
+         require(plan['request']==self.sent,'stale commit')
+@@ -103,7 +115,12 @@
+             return 'LOCAL'
+         node=plan['rank_to_host'][str(plan['failed'])]
+         self.verify([*self.kept,node])
+-        self.s.run('scontrol','update','JobId='+self.job,'Comment=ACK2:'+self.sent)
++        try:
++            self.s.run('scontrol','update','JobId='+self.job,'Comment=ACK2:'+self.sent)
++        except (OSError, RuntimeError, subprocess.TimeoutExpired):
++            # A lost write reply can leave a verified placement. Reuse the
++            # existing owner and node checks below without issuing a new ACK.
++            self.verify([*self.kept,node])
+         reply=self.s.run('squeue','-h','-j',self.job,'-o','%k')
+         record=self.s.fields(self.s.run('scontrol','-o','show','node',node))
+         require(reply=='VERIFIED:'+self.sent+':'+node and record['State']=='ALLOCATED'

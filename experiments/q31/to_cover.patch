@@ -1,0 +1,119 @@
+diff --git a/adapters/standby.py b/adapters/standby.py
+index 7d94865..c9a2d8c 100644
+--- a/adapters/standby.py
++++ b/adapters/standby.py
+@@ -100,13 +100,15 @@
+
+ class StandbyCoordination(Sharing):
+     """One session for a running job, its optional standby and a hard loss."""
+
+-    def __init__(self, planner, owner=None, *, port=None, profile=None, budget_ms):
++    def __init__(
++        self, planner, owner=None, *, port=None, profile=None, budget_ms, dual=False
++    ):
+         self.owner = owner
+         port = owner.port if owner else port
+         super().__init__(
+-            planner, port, port.scope[0], profile=profile, budget_ms=budget_ms
++            planner, port, port.scope[0], profile=profile, budget_ms=budget_ms, dual=dual
+         )
+
+     def evaluate(self, facts, plan, benefit):
+         if (
+diff --git a/metastack/joint.inc b/metastack/joint.inc
+index bf846bb..5bf49a1 100644
+--- a/metastack/joint.inc
++++ b/metastack/joint.inc
+@@ -133,8 +133,67 @@
+          (unsigned long long)cost.stay,(unsigned long long)cost.move);
+     return true;
+ }
+
++/* Every currently exposed registration must be able to use this public
++ * node. An owner-specific loan or an ordinary referral cannot substitute. */
++static bool _covers_exposed(node_record_t *n)
++{
++    if (!n || !_sop_idle(n) || _binding(n) || sop.referral[n->index][0]) return false;
++    /* After a verified swap, the replacement is an ordinary training node.
++     * Its later return cannot be counted as new public standby capacity. */
++    for (unsigned i=0;i<sop.count;i++) {
++        sop_req_t *move=&sop.queue[i];
++        if (move->stage==SOP_ACK && move->source && move->slot==n) return false;
++    }
++    for (unsigned i=0;i<registrations_n;i++) {
++        standby_t *p=registrations+i;
++        if (p->retired || !p->rigid) continue;
++        job_record_t *j=find_job_record(p->owner);
++        if (!j || !IS_JOB_RUNNING(j) || _private(p,j)) continue;
++        if (!j->part_ptr || !j->part_ptr->node_bitmap ||
++            !bit_test(j->part_ptr->node_bitmap,n->index)) return false;
++    }
++    return true;
++}
++
++/* Only the last statistically protected unit can be exposed, for one
++ * uncontested MOVE2. A forecast never changes guard or authorizes the
++ * CHECKING node. Its actual PASS remains mandatory for future requests. */
++static bool _cover_move(const sop_req_t *r,node_record_t *n,unsigned ready,uint64_t now)
++{
++    if (!_covers_exposed(n)) return false;
++    for (unsigned i=0;i<sop.count;i++)
++        if (sop.queue[i].minimum && sop.queue[i].stage==SOP_WAIT) return false;
++    node_record_t *next=NULL;
++    uint64_t eta=0;
++    for (int k=0;k<node_record_count;k++) {
++        node_record_t *candidate=node_record_table_ptr[k];
++        if (candidate==n || candidate==r->source || sop.health[k]!=SOP_CHECKING ||
++            !sop.inspection[k] || review_until[k]<=now || !_covers_exposed(candidate))
++            continue;
++        if (!next || review_until[k]-now<eta) {
++            next=candidate;
++            eta=review_until[k]-now;
++        }
++    }
++    const char *limit=getenv("SOP_COVER_MS");
++    unsigned long long budget=0;
++    int end=0;
++    if (!limit || !*limit || limit[strspn(limit,"0123456789")] ||
++        sscanf(limit,"%12llu%n",&budget,&end)!=1 || limit[end])
++        budget=0;
++    bool allow=next && eta<=budget;
++#ifdef SOP_COVER_CONTROL
++    /* Experimental unguarded comparison, unavailable in a normal build. */
++    if (limit && !strcmp(limit,"unlimited")) allow=true;
++#endif
++    info("SOP_ASYNC cover ms=%llu job=%u request=%s node=%s next=%s eta=%llu guard=%u ready=%u allow=%u limit=%s",
++         (unsigned long long)now,r->jid,r->nonce,n->name,next?next->name:"none",
++         (unsigned long long)eta,sop.guard,ready,(unsigned)allow,limit?limit:"0");
++    return allow;
++}
++
+ static void _joint_dispatch(uint64_t now)
+ {
+     unsigned ready=0;
+     for (int k=0;k<node_record_count;k++)
+@@ -156,9 +215,12 @@
+     for (int i=0;i<node_record_count;i++) {
+         int k=(first+i)%node_record_count;
+         node_record_t *n=node_record_table_ptr[k];
+         bool public_slot=_public_unit(n);
+-        if (ready<sop.guard || (public_slot && ready==sop.guard)) continue;
++        bool protected_slot=public_slot && ready==sop.guard;
++        if (ready<sop.guard) continue;
++        if (protected_slot && (ready!=1 || !_gp_mode("adaptive") ||
++            !sop.window_ms || sop.fixed || !pressure.count)) continue;
+         if (sop.health[k]!=SOP_READY || !_sop_idle(n)) continue;
+         unsigned ordinary,best=0,tier=0,contenders=0;
+         sop_req_t *choice=NULL,*candidates[SOP_LIMIT];
+         job_record_t *b=_ordinary(n,&ordinary,loan && loan->spare!=n?loan->consent:0);
+@@ -175,8 +237,10 @@
+             }
+             candidates[contenders++]=r;
+         }
+         bool solo=!b && contenders==1;
++        if (protected_slot && (!solo || !candidates[0]->typical_fast_us ||
++            !_cover_move(candidates[0],n,ready,now))) continue;
+         for (unsigned i=0;i<contenders;i++) {
+             sop_req_t *r=candidates[i];
+             if (r->typical_fast_us) {
+                 sop_finish_t cost=_sop_finish(r,now,solo);

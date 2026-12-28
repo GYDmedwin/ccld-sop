@@ -1,0 +1,9 @@
+adapters/cm.patch whitespace=-blank-at-eol
+experiments/q31/to_operations.patch whitespace=-blank-at-eol,-space-before-tab
+experiments/q31/to_execution.patch whitespace=-blank-at-eol
+# Keep unified diff context and the verbatim upstream license.
+adapters/metastack/controller/integration.patch whitespace=-space-before-tab,-blank-at-eol
+licenses/metastack/LICENSE.OpenSSL whitespace=-blank-at-eol
+experiments/direct/frontend.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
+experiments/hybrid_grant/resume.patch whitespace=-blank-at-eol
+experiments/q31/to_stream.patch whitespace=-blank-at-eol

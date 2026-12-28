@@ -1,0 +1,364 @@
+diff --git a/metastack/ccld_async.inc b/metastack/ccld_async.inc
+index 3246cb2..355e2f7 100644
+--- a/metastack/ccld_async.inc
++++ b/metastack/ccld_async.inc
+@@ -16,8 +16,9 @@
+     char *membership;
+     unsigned minimum;
+     bool profiled,wait_logged;
+     unsigned horizon,full_us,small_us,cold,switch_ms,wait_ms;
++    unsigned typical_fast_us,typical_stay_us,typical_pause_ms;
+     uint64_t created, until;
+     char nonce[17];
+     sop_stage_t stage;
+     node_record_t *slot, *source;
+@@ -514,9 +515,9 @@
+         if (!strncmp(msg,"SOP3:GIVE_HARD:",15)) return _give(j,msg+15,true);
+         if (!strncmp(msg,"SOP3:LOCAL:",11)) return _local_commit(j,msg+11);
+         _guard();
+     }
+-    if (!strncmp(msg,"SOP3:MOVE:",10)) {
++    if (!strncmp(msg,"SOP3:MOVE:",10) || !strncmp(msg,"SOP3:MOVE2:",11)) {
+         standby_t *p=_registration(j->job_id);
+         if (p && p->asked && !p->consent) return EBUSY;
+         return _move(j,msg,r);
+     }
+diff --git a/metastack/joint.inc b/metastack/joint.inc
+index 4cdef4c..bf846bb 100644
+--- a/metastack/joint.inc
++++ b/metastack/joint.inc
+@@ -108,24 +108,30 @@
+ }
+
+ #include "next_ready.inc"
+
+-/* A solitary move can have zero near-term gain if the handoff itself
+- * exceeds the ranking window. Compare completion from dispatch instead.
+- * Time spent waiting shortens only the stay path: on the move path each
+- * update made since pricing must be replayed from the same checkpoint.
+- * Work already uses CM's fast stay, slow move and slow handoff estimates. */
++/* With a fixed checkpoint every update made while waiting must be replayed.
++ * Both estimates refer to the same checkpoint and pricing clock. */
++typedef struct { uint64_t stay,move; } sop_finish_t;
++static sop_finish_t _sop_finish(const sop_req_t *r,uint64_t now,bool typical)
++{
++    uint64_t waited=(now-r->priced)*1000;
++    uint64_t total=(uint64_t)r->remaining*(typical?r->typical_stay_us:r->small_us);
++    uint64_t pause=typical?r->typical_pause_ms:r->cold;
++    uint64_t fast=typical?r->typical_fast_us:r->full_us;
++    return (sop_finish_t){total>waited?total-waited:0,
++                          pause*1000+((uint64_t)r->remaining+r->redo)*fast};
++}
++
++/* An uncontested move can finish earlier even with zero short-window gain. */
+ static bool _solo_finishes_earlier(const sop_req_t *r,node_record_t *n,uint64_t now)
+ {
+     if (now<r->priced || now>=r->until) return false;
+-    uint64_t waited=(now-r->priced)*1000;
+-    uint64_t total=(uint64_t)r->remaining*r->small_us;
+-    uint64_t stay=total>waited?total-waited:0;
+-    uint64_t move=(uint64_t)r->cold*1000+((uint64_t)r->remaining+r->redo)*r->full_us;
+-    if (move>=stay) return false;
++    sop_finish_t cost=_sop_finish(r,now,r->typical_fast_us!=0);
++    if (cost.move>=cost.stay) return false;
+     info("SOP_ASYNC uncontested job=%u request=%s node=%s ms=%llu age_us=%llu stay_us=%llu move_us=%llu",
+-         r->jid,r->nonce,n->name,(unsigned long long)now,(unsigned long long)waited,
+-         (unsigned long long)stay,(unsigned long long)move);
++         r->jid,r->nonce,n->name,(unsigned long long)now,(unsigned long long)(now-r->priced)*1000,
++         (unsigned long long)cost.stay,(unsigned long long)cost.move);
+     return true;
+ }
+
+ static void _joint_dispatch(uint64_t now)
+@@ -153,17 +159,36 @@
+         bool public_slot=_public_unit(n);
+         if (ready<sop.guard || (public_slot && ready==sop.guard)) continue;
+         if (sop.health[k]!=SOP_READY || !_sop_idle(n)) continue;
+         unsigned ordinary,best=0,tier=0,contenders=0;
+-        sop_req_t *choice=NULL;
++        sop_req_t *choice=NULL,*candidates[SOP_LIMIT];
+         job_record_t *b=_ordinary(n,&ordinary,loan && loan->spare!=n?loan->consent:0);
+         for (unsigned i=0;i<sop.count;i++) {
+             sop_req_t *r=&sop.queue[i];
+             if (r->stage!=SOP_WAIT || !r->source || !_eligible(n,r->jid,0)) continue;
+             job_record_t *parent=find_job_record(r->jid);
+             if (!parent || !parent->part_ptr ||
+                 !bit_test(parent->part_ptr->node_bitmap,k)) continue;
+-            contenders++;
++            /* A stale or no-longer-profitable MOVE2 cannot block a peer. */
++            if (r->typical_fast_us) {
++                sop_finish_t cost=_sop_finish(r,now,true);
++                if (cost.move>=cost.stay) continue;
++            }
++            candidates[contenders++]=r;
++        }
++        bool solo=!b && contenders==1;
++        for (unsigned i=0;i<contenders;i++) {
++            sop_req_t *r=candidates[i];
++            if (r->typical_fast_us) {
++                sop_finish_t cost=_sop_finish(r,now,solo);
++                info("SOP_ASYNC dual job=%u request=%s node=%s ms=%llu basis=%s stay_us=%llu move_us=%llu eligible=%u",
++                     r->jid,r->nonce,n->name,(unsigned long long)now,solo?"typical":"conservative",
++                     (unsigned long long)cost.stay,(unsigned long long)cost.move,
++                     (unsigned)(cost.move<cost.stay));
++                /* A priority tier only orders profitable moves. */
++                if (cost.move>=cost.stay) continue;
++            }
++            job_record_t *parent=find_job_record(r->jid);
+             unsigned gain=_gain(r,now);
+             if (!choice || _sop_tier(parent)>tier ||
+                 (_sop_tier(parent)==tier && gain>best)) {
+                 choice=r;
+@@ -171,10 +196,10 @@
+                 best=gain;
+             }
+         }
+         bool move_first;
+-        if (!best && !b) {
+-            if (contenders!=1 || !_solo_finishes_earlier(choice,n,now)) continue;
++        if ((!best && !b) || (solo && choice && choice->typical_fast_us)) {
++            if (!solo || !choice || !_solo_finishes_earlier(choice,n,now)) continue;
+             move_first=true;
+         } else if (choice && b && tier!=_sop_tier(b))
+             move_first=tier>_sop_tier(b);
+         else
+@@ -201,20 +226,35 @@
+ {
+     int end=0;
+     char nonce[17],source[16];
+     unsigned budget,step,remain,redo,full,small,pause;
++    bool dual=!strncmp(msg,"SOP3:MOVE2:",11);
++    unsigned fast=0,stay=0,handoff=0;
++    msg+=dual?11:10;
+     if (!_joint() || !j->part_ptr || !j->nodes || j->restart_cnt ||
+-        sscanf(msg,"SOP3:MOVE:%16[0-9a-f]:%6u:%9u:%9u:%9u:%9u:%9u:%6u:%15[^:]:%n",
+-               nonce,&budget,&step,&remain,&redo,&full,&small,&pause,source,&end)!=9 ||
++        sscanf(msg,"%16[0-9a-f]:%6u:%9u:%9u:%9u:%9u:%9u:%6u:%n",
++               nonce,&budget,&step,&remain,&redo,&full,&small,&pause,&end)!=8 ||
+         !end || strlen(nonce)!=16 || !budget || budget>120000 || !step || !remain ||
+-        redo>step || !full || !small || full>=small || strcmp(msg+end,j->nodes))
++        redo>step || !full || !small || (!dual && full>=small))
++        return EINVAL;
++    if (dual) {
++        int extra=0;
++        if (sscanf(msg+end,"%9u:%9u:%6u:%n",&fast,&stay,&handoff,&extra)!=3 ||
++            !extra || !fast || fast>=stay || fast>full || stay<small || handoff>pause ||
++            strspn(msg+17,"0123456789:")<(size_t)(end+extra-17)) return EINVAL;
++        end+=extra;
++    }
++    msg+=end;
++    end=0;
++    if (sscanf(msg,"%15[^:]:%n",source,&end)!=1 || !end || strcmp(msg+end,j->nodes))
+         return EINVAL;
+     node_record_t *old=find_node_record(source);
+     if (!old || !bit_test(j->node_bitmap,old->index) || sop.health[old->index]!=SOP_NORMAL)
+         return EINVAL;
+     uint64_t now=_sop_now();
+     if (r && !strcmp(nonce,r->nonce)) {
+-        if (old!=r->source || r->horizon!=budget || !_sop_alive(r) || step<r->progress)
++        if (old!=r->source || r->horizon!=budget || !_sop_alive(r) || step<r->progress ||
++            dual!=(r->typical_fast_us!=0))
+             return EINVAL;
+         if (r->stage!=SOP_WAIT) return SLURM_SUCCESS;
+         /* The checkpoint can finish saving after the update was observed.
+          * At a given step only a newer checkpoint advances the quote. Keep
+@@ -246,11 +286,17 @@
+     r->redo=redo;
+     r->full_us=full;
+     r->small_us=small;
+     r->cold=pause;
++    r->typical_fast_us=fast;
++    r->typical_stay_us=stay;
++    r->typical_pause_ms=handoff;
+     info("SOP_ASYNC price job=%u request=%s ms=%llu step=%u left=%u redo=%u fast_us=%u stay_us=%u pause=%u basis_ms=%llu",
+          r->jid,nonce,(unsigned long long)now,step,remain,redo,full,small,pause,
+          (unsigned long long)r->priced);
++    if (dual)
++        info("SOP_ASYNC typical job=%u request=%s ms=%llu fast_us=%u stay_us=%u pause=%u basis_ms=%llu",
++             r->jid,nonce,(unsigned long long)now,fast,stay,handoff,(unsigned long long)r->priced);
+     ccld_async_tick();
+     return SLURM_SUCCESS;
+ }
+
+diff --git a/adapters/metastack/shared.py b/adapters/metastack/shared.py
+index cd7734f..aab03aa 100644
+--- a/adapters/metastack/shared.py
++++ b/adapters/metastack/shared.py
+@@ -12,8 +12,19 @@
+             or not 0 < budget_ms <= 120000
+         ):
+             raise ValueError("invalid optional request")
+         state = self._check(req)
++        typical = (work.typical_fast_us, work.typical_stay_us, work.typical_pause_ms)
++        if all(x is None for x in typical):
++            typical = ()
++        elif not (
++            all(type(x) is int for x in typical)
++            and 0 < typical[0] <= work.fast_us
++            and typical[1] >= work.stay_us > 0
++            and typical[0] < typical[1]
++            and 0 <= typical[2] <= work.pause_ms
++        ):
++            raise ValueError("invalid typical estimate")
+         data = ":".join(
+             str(x)
+             for x in (
+                 budget_ms,
+@@ -22,12 +33,13 @@
+                 work.replay,
+                 work.fast_us,
+                 work.stay_us,
+                 work.pause_ms,
++                *typical,
+                 source,
+             )
+         )
+-        self._post("MOVE", req, state, data)
++        self._post("MOVE2" if typical else "MOVE", req, state, data)
+         self.channel.kept = list(req.retained)
+         self.channel.sent = req.request_id
+
+     def status(self, req):
+diff --git a/adapters/performance.py b/adapters/performance.py
+index b82dbc9..b815093 100644
+--- a/adapters/performance.py
++++ b/adapters/performance.py
+@@ -122,9 +122,11 @@
+         if not remaining:
+             return keep("finished")
+
+         path = planner.root / "switch-offer.json"
+-        offer = json.loads(path.read_text()) if path.is_file() else {}
++        dual = getattr(getattr(planner, "capacity", None), "dual", False) is True
++        # Only a fresh delivery from the bidding session can authorize a move.
++        offer = json.loads(path.read_text()) if not dual and path.is_file() else {}
+         binding = dict(
+             planner.inbox.binding,
+             job=planner.manager.job_name,
+             update=facts.common_update,
+@@ -177,19 +179,26 @@
+             rates.before - rates.current
+         )
+         if forecast is None:
+             return keep("no_comparable_replacements")
+-        if not result.worthwhile:
++        if dual:
++            if result.conservative_saved_s is None:
++                return keep("no_robust_gain")
++            if result.saved_s is None or result.saved_s <= 0:
++                return keep("no_typical_gain")
++        elif not result.worthwhile:
+             return keep("no_robust_gain")
+
+-        if "quote_id" in report:
++        if "quote_id" in report and not dual:
+             return keep("optional_gain")
+
+         # Affected pairs alone cannot distinguish which endpoint to replace.
+         source, target = offer.get("bottleneck_host"), offer.get("candidate")
+         endpoints = {facts.hosts[r] for pair in health["affected_dp"] for r in pair}
+         if source not in endpoints:
+             return keep("unverified_bottleneck")
++        if "quote_id" in report:
++            return keep("optional_gain")
+         if (
+             not isinstance(target, str)
+             or not target
+             or target in facts.hosts
+diff --git a/adapters/sharing.py b/adapters/sharing.py
+index 4f91cf0..14909f7 100644
+--- a/adapters/sharing.py
++++ b/adapters/sharing.py
+@@ -10,10 +10,13 @@
+ from .checkpoints import claim, distinct
+
+
+ class Sharing(Coordination):
+-    def __init__(self, planner, port: SharedCapacity, job_id, *, profile, budget_ms):
++    def __init__(
++        self, planner, port: SharedCapacity, job_id, *, profile, budget_ms, dual=False
++    ):
+         super().__init__(planner, port, job_id, budget_ms=budget_ms, profile=profile)
++        self.dual = dual
+         self.move = self.source = self.stage = self.priced = None
+         self.grant = None
+         self.approval = None
+
+@@ -35,8 +38,17 @@
+
+     def ask(self, facts, report):
+         if not self.move:
+             return super().ask(facts, report)
++        # Do not attach a delivered host to another execution or changed source.
++        if self.dual and (
++            self.planner.inbox.binding
++            != dict(attempt=self.move.attempt, epoch=self.move.epoch)
++            or self.move.retained != distinct(facts.hosts)
++            or self.profile.get("bottleneck_host") != self.source
++            or facts.common_update < self.move.update
++        ):
++            return None
+         # A queued expression of interest can be re-priced at any common update.
+         # Only a native grant may enter the existing Q2 placement checks.
+         offer = dict(
+             self.profile,
+@@ -155,16 +167,17 @@
+                 retained=tuple(dict.fromkeys(facts.hosts)),
+             )
+         key = benefit["window"][-1], benefit["from_step"]
+         if self.priced != key:
+-            work = Work.from_estimate(facts.common_update, benefit)
++            work = Work.from_estimate(facts.common_update, benefit, dual=self.dual)
+             self.port.move(self.move, self.source, work, self.budget_ms)
+             self.record(
+                 "move" if self.priced is None else "refresh",
+                 request=asdict(self.move),
+                 source=self.source,
+-                work=asdict(work),
++                work={k: v for k, v in asdict(work).items() if v is not None},
+                 net_s=benefit["conservative_saved_s"],
++                **({"typical_net_s": benefit["saved_s"]} if self.dual else {}),
+             )
+             self.priced = key
+
+     def handover(self, plan, restart=None):
+diff --git a/ccld_sop/opportunity.py b/ccld_sop/opportunity.py
+index 39c3be8..dbef1b0 100644
+--- a/ccld_sop/opportunity.py
++++ b/ccld_sop/opportunity.py
+@@ -14,22 +14,33 @@
+     replay: int
+     fast_us: int
+     stay_us: int
+     pause_ms: int
++    typical_fast_us: int | None = None
++    typical_stay_us: int | None = None
++    typical_pause_ms: int | None = None
+
+     @classmethod
+-    def from_estimate(cls, update, result):
+-        """Use the slower forecast, faster stay rate and measured slow handover."""
++    def from_estimate(cls, update, result, *, dual=False):
++        """Price both scenarios for the same remaining work and checkpoint."""
+         unit = result["tokens_per_update"]
+         if not unit or not result.get("forecast") or not result["forecast"]["low"]:
+             raise ValueError("missing comparable throughput")
++        typical = ()
++        if dual:
++            typical = (
++                ceil(unit * 1e6 / result["forecast"]["typical"]),
++                floor(unit * 1e6 / result["rates"]["current"]),
++                ceil(1000 * result["handover"]["typical"]),
++            )
+         return cls(
+             update,
+             result["remaining_tokens"] // unit,
+             result["redo_now_tokens"] // unit,
+             ceil(unit * 1e6 / result["forecast"]["low"]),
+             floor(unit * 1e6 / result["rates"]["fast_window"]),
+             ceil(1000 * result["handover"]["slow"]),
++            *typical,
+         )
+
+
+ class SharedCapacity(CapacityPort, Protocol):

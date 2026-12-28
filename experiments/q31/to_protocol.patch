@@ -1,0 +1,331 @@
+diff --git a/adapters/cm.py b/adapters/cm.py
+index 86137ab..5584648 100644
+--- a/adapters/cm.py
++++ b/adapters/cm.py
+@@ -297,2 +297,5 @@ class Planner:
+         key["target"] = list(plan.target)
++        approval = getattr(self.capacity, "approval", None)
++        if approval is not None:
++            key["request"] = approval["request"]
+         if health:
+diff --git a/metastack/ccld_async.inc b/metastack/ccld_async.inc
+index c5e018e..e0f0aad 100644
+--- a/metastack/ccld_async.inc
++++ b/metastack/ccld_async.inc
+@@ -30,2 +30,3 @@ static struct {
+     unsigned count, budget, guard, fixed;
++    uint64_t inspection[SOP_LIMIT], last_inspection;
+     uint64_t window_ms;
+@@ -89,3 +90,4 @@ static void _sop_set(node_record_t *n,sop_health_t next,uint32_t jid,const char
+     xfree(n->comment);
+-    n->comment=xstrdup_printf("SOP2/%s/%u",sop_states[next],jid);
++    n->comment=xstrdup_printf("SOP2/%s/%llu",sop_states[next],
++        (unsigned long long)(next==SOP_CHECKING?sop.inspection[n->index]:jid));
+     last_node_update=time(NULL);
+@@ -403,3 +405,3 @@ extern int ccld_node_command(update_node_msg_t *msg)
+     if (!_sop_enabled()) return -1;
+-    if (!msg->node_names || strncmp(msg->comment,"SOP2:",5) ||
++    if (!msg->node_names || !msg->comment || strncmp(msg->comment,"SOP2:",5) ||
+         !(n=find_node_record(msg->node_names))) return EINVAL;
+@@ -415,2 +417,12 @@ extern int ccld_node_command(update_node_msg_t *msg)
+     }
++    /* Only an inspector holding this node's current round may update its
++     * forecast or settle it. Check and consume under the same node lock. */
++    if (h==SOP_CHECKING) {
++        char prefix[48];
++        int len=snprintf(prefix,sizeof(prefix),"RESULT:%llu:",
++                         (unsigned long long)sop.inspection[n->index]);
++        if (!sop.inspection[n->index] || len<=0 || strncmp(op,prefix,len))
++            return EINVAL;
++        op+=len;
++    }
+     if (!strncmp(op,"REVIEW:",7) && h==SOP_CHECKING && _sop_idle(n)) {
+@@ -428,3 +440,8 @@ extern int ccld_node_command(update_node_msg_t *msg)
+         ((h==SOP_NORMAL && enrolled<sop.budget) || h==SOP_QUARANTINED || h==SOP_SUSPECT))
++    {
++        /* Global within this controller, including two checks in one tick. */
++        sop.last_inspection=MAX(_sop_now(),sop.last_inspection+1);
++        sop.inspection[n->index]=sop.last_inspection;
+         next=SOP_CHECKING;
++    }
+     else if (!strcmp(op,"PASS") && h==SOP_CHECKING && _sop_idle(n))
+@@ -436,2 +453,3 @@ extern int ccld_node_command(update_node_msg_t *msg)
+     else return EINVAL;
++    if (next!=SOP_CHECKING) sop.inspection[n->index]=0;
+     review_until[n->index]=0;
+diff --git a/metastack/joint.inc b/metastack/joint.inc
+index 3b91522..d7e37d0 100644
+--- a/metastack/joint.inc
++++ b/metastack/joint.inc
+@@ -176,3 +176,10 @@ static int _move(job_record_t *j,const char *msg,sop_req_t *r)
+             return EINVAL;
+-        if (r->stage!=SOP_WAIT || step==r->progress) return SLURM_SUCCESS;
++        if (r->stage!=SOP_WAIT) return SLURM_SUCCESS;
++        /* The checkpoint can finish saving after the update was observed.
++         * At a given step only a newer checkpoint advances the quote. Keep
++         * the previous price clock so a delayed save cannot reset its age. */
++        if (step==r->progress) {
++            if (redo>r->redo) return EINVAL;
++            if (redo==r->redo) return SLURM_SUCCESS;
++        }
+     } else {
+@@ -194,3 +201,3 @@ static int _move(job_record_t *j,const char *msg,sop_req_t *r)
+     }
+-    r->priced=now;
++    if (step!=r->progress) r->priced=now;
+     r->progress=step;
+@@ -201,4 +208,5 @@ static int _move(job_record_t *j,const char *msg,sop_req_t *r)
+     r->cold=pause;
+-    info("SOP_ASYNC price job=%u request=%s ms=%llu step=%u left=%u redo=%u fast_us=%u stay_us=%u pause=%u",
+-         r->jid,nonce,(unsigned long long)now,step,remain,redo,full,small,pause);
++    info("SOP_ASYNC price job=%u request=%s ms=%llu step=%u left=%u redo=%u fast_us=%u stay_us=%u pause=%u basis_ms=%llu",
++         r->jid,nonce,(unsigned long long)now,step,remain,redo,full,small,pause,
++         (unsigned long long)r->priced);
+     ccld_async_tick();
+diff --git a/adapters/sharing.py b/adapters/sharing.py
+index f5b4808..6b6624f 100644
+--- a/adapters/sharing.py
++++ b/adapters/sharing.py
+@@ -3,2 +3,4 @@
+ from dataclasses import asdict
++import json
++import os
+ import secrets
+@@ -16,2 +18,3 @@ class Sharing(Coordination):
+         self.grant = None
++        self.approval = None
+
+@@ -43,3 +46,3 @@ class Sharing(Coordination):
+             bottleneck_host=self.source,
+-            candidate=None
++            candidate=None,
+         )
+@@ -59,2 +62,5 @@ class Sharing(Coordination):
+     def evaluate(self, facts, plan, benefit):
++        self.approval = None
++        if self.hold:
++            return super().evaluate(facts, plan, benefit)
+         if self.grant:
+@@ -74,2 +80,15 @@ class Sharing(Coordination):
+             else:
++                req = self.move
++                self.approval = dict(
++                    job=self.planner.manager.job_name,
++                    attempt=req.attempt,
++                    epoch=req.epoch,
++                    request=req.request_id,
++                    action=plan.action,
++                    reason=plan.reason,
++                    scope=plan.scope,
++                    original=list(facts.hosts),
++                    target=list(plan.target),
++                    from_step=plan.from_step,
++                )
+                 self.record("approved", request=self.move.request_id, benefit=benefit)
+@@ -126,3 +145,3 @@ class Sharing(Coordination):
+                 target=1,
+-                retained=tuple(dict.fromkeys(facts.hosts))
++                retained=tuple(dict.fromkeys(facts.hosts)),
+             )
+@@ -142,10 +161,25 @@ class Sharing(Coordination):
+     def handover(self, plan, restart):
+-        """Launch after placement validation, release only after the new group commits."""
++        """The CM serializes plan changes. Competing launches must claim once."""
++        req, approval = self.move, self.approval
++        if self.hold or (self.planner.root / "hold.json").exists():
++            raise ValueError("handover on hold")
+         if (
+             not self.grant
+-            or not self.move
+-            or plan["action"] != Action.REPLACE
+-            or plan["reason"] != "earlier_completion"
+-            or self.source in plan["target"]
+-            or sorted([*plan["target"], self.source])
++            or not req
++            or not approval
++            or any(plan.get(k) != v for k, v in approval.items())
++            or req.job_id != self.job_id
++            or approval["job"] != self.planner.manager.job_name
++            or approval["request"] != req.request_id
++            or self.grant["request"] != req.request_id
++            or self.grant["status"] != "DELIVERED"
++            or self.planner.inbox.binding != dict(attempt=req.attempt, epoch=req.epoch)
++            or (approval["attempt"], approval["epoch"]) != (req.attempt, req.epoch)
++            or approval["action"] != Action.REPLACE
++            or approval["reason"] != "earlier_completion"
++            or tuple(approval["original"]) != req.retained
++            or self.source not in req.retained
++            or approval["target"]
++            != [self.grant["new_host"] if h == self.source else h for h in req.retained]
++            or sorted([*approval["target"], self.source])
+             != sorted(self.grant["allocation"])
+@@ -153,4 +187,22 @@ class Sharing(Coordination):
+             raise ValueError("unauthorized handover")
++        # Exclusive creation blocks a second CM reading the same operation
++        # directory. A partial marker means unknown outcome, never permission.
++        marker = self.planner.root / f"handover-{req.request_id}.json"
++        try:
++            with marker.open("x") as f:
++                json.dump(approval, f)
++                f.flush()
++                os.fsync(f.fileno())
++        except FileExistsError as exc:
++            raise ValueError("handover already claimed") from exc
++        try:
++            self._execute_handover(req, approval, restart)
++        except Exception:
++            self.escalate(
++                "handover_interrupted", req, self.grant, approval["from_step"]
++            )
++            raise
++
++    def _execute_handover(self, req, plan, restart):
+         target = plan["target"]
+-        req = self.move
+         activation = dict(
+@@ -164,9 +216,3 @@ class Sharing(Coordination):
+         self.record("activate", plan=activation)
+-        try:
+-            proofs = restart(activation)
+-        except Exception:
+-            self.escalate(
+-                "handover_interrupted", req, self.grant, activation["checkpoint"]
+-            )
+-            raise
++        proofs = restart(activation)
+         if (
+diff --git a/tests/q31-driver.py b/tests/q31-driver.py
+index 9899bf2..96c6cf9 100644
+--- a/tests/q31-driver.py
++++ b/tests/q31-driver.py
+@@ -168,5 +168,4 @@ with ExitStack() as stack:
+     failed, review = ("v0006", "v0007") if ready else ("v0007", "v0006")
+-    inv.check(failed)
+-    inv.report(failed, "FAIL")
+-    inv.check(review)
++    inv.check(failed).report("FAIL")
++    inspection = inv.check(review)
+     until(
+@@ -184,5 +183,5 @@ with ExitStack() as stack:
+         assert inv.inspect(review)
+-        inv.report(review, "PASS")
++        inspection.report("PASS")
+     else:
+-        inv.report(review, "REVIEW:10500")
++        inspection.report("REVIEW:10500")
+     snapshot("initial")
+@@ -201,3 +200,3 @@ with ExitStack() as stack:
+         stamp("pass", node=review)
+-        inv.report(review, "PASS")
++        inspection.report("PASS")
+     until(lambda: all(p.poll() == 0 for p in children.values()), 65)
+diff --git a/tests/q32-driver.py b/tests/q32-driver.py
+index 6352652..bef15ab 100644
+--- a/tests/q32-driver.py
++++ b/tests/q32-driver.py
+@@ -269,5 +269,4 @@ def trial(stack):
+             start(root, "agent", "/ft/runtime/agent.py")
+-    inv.check("v0007")
+-    inv.report("v0007", "FAIL")
+-    inv.check(spare)
++    inv.check("v0007").report("FAIL")
++    inspection = inv.check(spare)
+     until(
+@@ -285,6 +284,6 @@ def trial(stack):
+     if cfg["ready_ms"]:
+-        inv.report(spare, "REVIEW:" + str(cfg["ready_ms"] + 350))
++        inspection.report("REVIEW:" + str(cfg["ready_ms"] + 350))
+     else:
+         assert inv.inspect(spare)
+-        inv.report(spare, "PASS")
++        inspection.report("PASS")
+     snapshot("initial")
+@@ -303,3 +302,3 @@ def trial(stack):
+     outstanding_return = set()
+-    checks = {spare: cfg["ready_ms"]} if cfg["ready_ms"] else {}
++    checks = {spare: (cfg["ready_ms"], inspection)} if cfg["ready_ms"] else {}
+     retries = {}
+@@ -339,7 +338,7 @@ def trial(stack):
+                 retries.pop(host, None)
+-                inv.check(host)
+-                inv.report(host, "REVIEW:750")
+-                checks[host] = (now() - begin) / 1e6 + 750
++                inspection = inv.check(host)
++                inspection.report("REVIEW:750")
++                checks[host] = ((now() - begin) / 1e6 + 750, inspection)
+                 stamp("check", node=host, native=n["State"], gres=n["GresUsed"])
+-        for host, due in list(checks.items()):
++        for host, (due, inspection) in list(checks.items()):
+             if ms < due:
+@@ -357,3 +356,3 @@ def trial(stack):
+             )
+-            inv.report(host, "FAIL" if bad else "PASS")
++            inspection.report("FAIL" if bad else "PASS")
+             del checks[host]
+diff --git a/tests/q33-driver.py b/tests/q33-driver.py
+index 6681da9..432bec3 100644
+--- a/tests/q33-driver.py
++++ b/tests/q33-driver.py
+@@ -82,4 +82,4 @@ def trial(stack):
+         assert inv.inspect(host)
+-        inv.check(host)
+-        inv.report(host, "PASS")
++        inspection = inv.check(host)
++        inspection.report("PASS")
+     snapshot("initial")
+@@ -135,7 +135,7 @@ def trial(stack):
+                 retries.pop(host, None)
+-                inv.check(host)
+-                inv.report(host, "REVIEW:750")
+-                checks[host] = (now() - begin) / 1e6 + 750
++                inspection = inv.check(host)
++                inspection.report("REVIEW:750")
++                checks[host] = ((now() - begin) / 1e6 + 750, inspection)
+                 stamp("check", node=host, native=n["State"], gres=n["GresUsed"])
+-        for host, due in list(checks.items()):
++        for host, (due, inspection) in list(checks.items()):
+             if ms < due:
+@@ -153,3 +153,3 @@ def trial(stack):
+             )
+-            inv.report(host, "FAIL" if bad else "PASS")
++            inspection.report("FAIL" if bad else "PASS")
+             del checks[host]
+diff --git a/tests/q3_joint-driver.py b/tests/q3_joint-driver.py
+index 4dd064a..ab274e4 100644
+--- a/tests/q3_joint-driver.py
++++ b/tests/q3_joint-driver.py
+@@ -120,9 +120,9 @@ def trial(stack):
+     assert inv.inspect(host)
+-    inv.check(host)
++    inspection = inv.check(host)
+     checks = {}
+     if cfg.get("inspect_ms"):
+-        inv.report(host, "REVIEW:" + str(cfg["inspect_ms"]))
+-        checks[host] = cfg["inspect_ms"]
++        inspection.report("REVIEW:" + str(cfg["inspect_ms"]))
++        checks[host] = (cfg["inspect_ms"], inspection)
+     else:
+-        inv.report(host, "PASS")
++        inspection.report("PASS")
+     snapshot("initial")
+@@ -185,7 +185,7 @@ def trial(stack):
+                 assert inv.inspect(host)
+-                inv.check(host)
++                inspection = inv.check(host)
+                 initial = host == "v0009" and "b" not in finished
+                 delay = cfg.get("review_ms", 750) if initial else 750
+-                inv.report(host, "REVIEW:" + str(delay))
+-                checks[host] = (now() - begin) / 1e6 + delay
++                inspection.report("REVIEW:" + str(delay))
++                checks[host] = ((now() - begin) / 1e6 + delay, inspection)
+                 stamp(
+@@ -200,3 +200,3 @@ def trial(stack):
+             finished.add("b")
+-        for host, due in list(checks.items()):
++        for host, (due, inspection) in list(checks.items()):
+             if ms < due:
+@@ -205,3 +205,3 @@ def trial(stack):
+             stamp("test", node=host, result="PASS", native=inv.state(host)["State"])
+-            inv.report(host, "PASS")
++            inspection.report("PASS")
+             del checks[host]

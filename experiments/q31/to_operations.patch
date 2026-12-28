@@ -1,0 +1,1953 @@
+diff --git a/adapters/cm.py b/adapters/cm.py
+index 5584648..01c2858 100644
+--- a/adapters/cm.py
++++ b/adapters/cm.py
+@@ -2,6 +2,7 @@
+ 
+ from dataclasses import asdict, replace
+ import json
++import secrets
+ import time
+ 
+ from cluster_manager.event.event_bus import Event, EventType
+@@ -14,8 +15,8 @@ from cluster_manager.config.global_config import (
+     INTERVAL_MONITOR,
+     logger,
+ )
+-from ccld_sop.policy import Evidence, Resources, decide
+-from adapters.observation import Coverage
++from ccld_sop.policy import Action, Evidence, Plan, Resources, decide
++from adapters.observation import Coverage, TrainingReview
+ from adapters.resources import recheck
+ from adapters.performance import consider
+ 
+@@ -27,6 +28,18 @@ class DecisionInbox(BalancedInbox):
+         self.skipped = False
+         self.start = None
+         self.coverage = Coverage()
++        meta = json.loads((self.root / "manifest.json").read_text())
++        expected = meta.get("transport_ranks", [])
++        if (
++            not isinstance(expected, list)
++            or any(type(i) is not int or not 0 <= i < self.view.world for i in expected)
++            or len(expected) != len(set(expected))
++        ):
++            raise ValueError("invalid transport observation scope")
++        self.expected = tuple(expected)
++        self.review = TrainingReview(
++            self._transport_health, meta.get("reference_step_ms")
++        )
+ 
+     def poll(self, bus):
+         if self.closed or time.monotonic() < self.next_poll:
+@@ -99,12 +112,16 @@ class Planner:
+         self.last_benefit = None
+         self.retry_after = 0
+         self.resources = Resources()
++        self.reviews = {}
++        self.next_review = 0
+         self.updated = None
+         self.last_coverage = None
++        self.last_follow_up = None
+         self.progress_at = time.monotonic()
+         self.alarm_at = None
+         self.transport = False
+         self.blocked = False
++        self.block_reason = None
+         self.previous = None
+         self.dp = None
+         self.dirty = True
+@@ -144,10 +161,12 @@ class Planner:
+                     self.dp.observe(m)
+                 except (KeyError, ValueError, TypeError, IndexError):
+                     self.blocked = True
++                    self.block_reason = "invalid_survivor_evidence"
+             return True
+         if event.type == EventType.NHC_MONITOR:
+             if m.get("type") == "job_release":
+                 self.blocked = True
++                self.block_reason = "allocation_released"
+             else:
+                 self.down.difference_update(m.get("rechecked_healthy") or [])
+                 self.down.update(m.get("abnormal_nodes") or [])
+@@ -155,6 +174,8 @@ class Planner:
+             return True
+         if event.type == EventType.LOG_MONITOR:
+             kind = m.get("type")
++            if kind == "iter":
++                self.inbox.review.observe(m)
+             if kind in ("hang", "exit", "timeout"):
+                 step = self.view.steps.updated if self.view.steps else None
+                 hint = m.get("cur_iter")
+@@ -163,6 +184,7 @@ class Planner:
+                 return True
+             if kind in ("loss", "inf"):
+                 self.blocked = True
++                self.block_reason = "training_" + kind
+                 return True
+         return False
+ 
+@@ -193,6 +215,38 @@ class Planner:
+             except Exception:
+                 logger.exception("CM resource recheck failed")
+                 self.resources = Resources(unavailable=frozenset(self.down))
++            for host in sorted(self.resources.check_failed & set(hosts)):
++                # Ordinary exits, observed slowness and lost ownership never refer.
++                if host not in self.reviews or self.reviews[host]["status"] == "NORMAL":
++                    self.reviews[host] = dict(
++                        ticket=secrets.token_hex(8), status="local_check_failed"
++                    )
++                entry = self.reviews[host]
++                if self.capacity and entry["status"] in (
++                    "local_check_failed",
++                    "unknown",
++                ):
++                    try:
++                        entry["status"] = self.capacity.port.refer(
++                            host, self.resources.owned, entry["ticket"]
++                        )
++                    except (OSError, ValueError, RuntimeError, TimeoutError):
++                        logger.exception("Unable to confirm site inspection request")
++                        entry["status"] = "unknown"
++                    self.dirty = True
++            # A new local PASS cannot settle an outstanding site inspection.
++            excluded = frozenset(
++                h
++                for h, r in self.reviews.items()
++                if r["status"] not in ("NORMAL", "local_check_failed")
++            )
++            if excluded:
++                self.resources = replace(
++                    self.resources,
++                    ready=self.resources.ready - excluded,
++                    spares=tuple(n for n in self.resources.spares if n not in excluded),
++                    unavailable=self.resources.unavailable | excluded,
++                )
+             self.refresh = False
+             self.probe_key = key
+             self.retry_after = now + float(INTERVAL_MONITOR)
+@@ -201,8 +255,6 @@ class Planner:
+     def evaluate(self):
+         """Called after draining a batch, and on idle ticks for incomplete evidence."""
+         now = time.monotonic()
+-        if self.capacity:
+-            self.capacity.poll()
+         view = self.view
+         summary = view.status()
+         steps = summary.get("step_evidence") or {}
+@@ -228,9 +280,23 @@ class Planner:
+             or (overdue >= 0 and not coverage["valid"])
+         )
+         hosts = tuple(view.instances.get(i, {}).get("host") for i in range(view.world))
+-        self.transport = self.transport or any(self.root.glob("transport-*.jsonl"))
++        self.transport = (
++            self.transport
++            or bool(self.inbox.expected)
++            or any(self.root.glob("transport-*.jsonl"))
++        )
+         try:
+             health = self.inbox.poll_transport() if self.transport else {}
++            missing = [
++                r
++                for r in self.inbox.expected
++                if not self.inbox.offsets.get(self.root / f"transport-{r}.jsonl")
++                or not (self.root / f"transport-{r}.jsonl").exists()
++            ]
++            if missing:
++                health = dict(
++                    transport="unconfirmed", performance="insufficient", missing=missing
++                )
+         except (OSError, ValueError):
+             # Missing or truncated transport streams cannot certify delivery.
+             health = {"transport": "unconfirmed", "performance": "insufficient"}
+@@ -277,11 +343,66 @@ class Planner:
+         )
+         if unknown and plan.reason == "awaiting_common_update":
+             plan = replace(plan, reason="step_observation_unknown")
+-        plan, benefit = consider(self, facts, health, plan, now)
+-        if self.capacity:
+-            plan = self.capacity.evaluate(facts, plan, benefit) or plan
++        if self.block_reason:
++            plan = Plan(Action.WAIT, self.block_reason)
++        session = self.capacity
++        benefit = None
++        try:
++            if session:
++                session.reconsider(facts)
++                session.poll()
++            if not session or not session.hold:
++                plan, benefit = consider(self, facts, health, plan, now)
++            if session:
++                plan = session.evaluate(facts, plan, benefit) or plan
++        except (RuntimeError, OSError, ValueError, KeyError):
++            req = session and (session.need or getattr(session, "move", None))
++            if not req:
++                raise
++            logger.exception("CM could not establish the state of a pending allocation")
++            proof = session.delivery or getattr(session, "grant", None)
++            session.escalate(
++                "handoff_unknown", req, proof or dict(status="UNCONFIRMED"), req.update
++            )
++            plan = Plan(Action.WAIT, session.hold["reason"])
++        if session and now >= self.next_review:
++            self.next_review = now + float(INTERVAL_MONITOR)
++            for host, item in self.reviews.items():
++                if item["status"] in ("CHECKING", "unknown", "QUARANTINED"):
++                    try:
++                        result = session.port.disposition(host, item["ticket"])
++                    except (OSError, RuntimeError, ValueError, KeyError):
++                        result = "unknown"
++                    if (
++                        result in ("CHECKING", "QUARANTINED", "NORMAL", "unknown")
++                        and result != item["status"]
++                    ):
++                        item["status"] = result
++                        self.refresh = True
++                        self.dirty = True
++        if self.resources.owned is not None or self.reviews:
++            summary["node_review"] = dict(
++                outside_allocation=(
++                    sorted(set(filter(None, hosts)) - self.resources.owned)
++                    if self.resources.owned is not None
++                    else None
++                ),
++                check_failed=sorted(self.resources.check_failed),
++                referrals=self.reviews,
++            )
+         if benefit is not None:
+             summary["benefit"] = benefit
++        review = self.inbox.review.check(view, health)
++        if review:
++            summary["training_review"] = review
++            if (
++                review["state"] == "stable"
++                and summary["assessment"] == "CHECK_THROUGHPUT"
++            ):
++                summary["assessment"] = "MONITOR"
++        follow_up = self.follow_up(plan, summary, health, overdue, review)
++        if follow_up:
++            summary["follow_up"] = follow_up
+         # A withdrawn offer must not leave a cached grant for a later offer.
+         if self.probe_key not in (None, "mandatory") and (
+             not benefit or benefit["verdict"] not in ("replace", "no_usable_grant")
+@@ -298,6 +419,14 @@ class Planner:
+         approval = getattr(self.capacity, "approval", None)
+         if approval is not None:
+             key["request"] = approval["request"]
++        elif (
++            session
++            and session.need
++            and session.delivery
++            and session.delivery.get("status") == "DELIVERED"
++            and plan.action == Action.REPLACE
++        ):
++            key["request"] = session.need.request_id
+         if health:
+             key["transport"] = health.get("transport")
+             key["training"] = health.get("training", "insufficient")
+@@ -307,12 +436,14 @@ class Planner:
+             key["checkpoint_dir"] = str(view.checkpoint)
+         if (
+             self.dirty
++            or follow_up != self.last_follow_up
+             or coverage != self.last_coverage
+             or health != getattr(self, "last_health", None)
+             or benefit != self.last_benefit
+             or key != self.previous
+         ):
+             self.dirty = False
++            self.last_follow_up = follow_up
+             self.last_coverage = coverage
+             self.last_benefit = benefit
+             self.last_health = health
+@@ -325,6 +456,58 @@ class Planner:
+         self.pending = key
+         return JobCommand.PUBLISH_PLAN
+ 
++    def follow_up(self, plan, summary, health, overdue, review):
++        """A timeout transfers responsibility for checking, never ownership."""
++
++        def item(owner, reason, what):
++            return dict(owner=owner, reason=reason, next_check=what)
++
++        if self.capacity and self.capacity.hold:
++            return self.capacity.hold
++        if (
++            self.blocked
++            or plan.reason
++            in (
++                "no_recovery_point",
++                "missing_checkpoint_executor",
++                "reconcile_allocation",
++            )
++            or self.view.steps
++            and self.view.steps.issue
++        ):
++            return item("operator", plan.reason, "verify training state and allocation")
++        if overdue >= 0 and self.updated is None and not self.view.exits:
++            if len(self.view.instances) < self.view.world:
++                reason = "registration_incomplete"
++            elif (
++                self.view.steps
++                and self.view.steps.expected_load is not None
++                and self.view.loaded is None
++            ):
++                reason = "load_unconfirmed"
++            else:
++                reason = "first_update_unconfirmed"
++            return item("operator", reason, "check supervisor, loader and step writers")
++        if (
++            plan.reason == "step_observation_unknown"
++            or health.get("transport") == "unconfirmed"
++        ):
++            return item(
++                "operator", "observation_gap", "inspect enabled evidence streams"
++            )
++        if plan.action == Action.WAIT:
++            return item(
++                "operator" if overdue >= 0 else "CM",
++                plan.reason,
++                "revalidate evidence and request",
++            )
++        if review and review["state"] != "stable":
++            return item(
++                "operator" if review["state"] in ("degraded", "insufficient") else "CM",
++                review["state"],
++                "check comparable work and subsequent training rate",
++            )
++
+     def publish(self):
+         if self.pending is None:
+             return
+diff --git a/adapters/coordination.py b/adapters/coordination.py
+index 315d2f1..fca1d8f 100644
+--- a/adapters/coordination.py
++++ b/adapters/coordination.py
+@@ -8,6 +8,7 @@ import time
+ 
+ from ccld_sop.capacity import CapacityPort, Request, demand
+ from ccld_sop.policy import Action, Plan
++from .checkpoints import CheckpointRestart, claim, distinct
+ 
+ 
+ class Coordination:
+@@ -20,10 +21,31 @@ class Coordination:
+         self.queue = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capacity")
+         self.pending = self.last_window = self.need = self.delivery = None
+         self.hold = None
++        self.checkpoints = None
++        self.activated = False
++        self.origin = None
++        self.origin_exits = None
++        self.needs_replay = False
+         self.log = planner.root / "capacity.jsonl"
+         self.sequence = 0
++        ticket = planner.root / "hold.json"
++        if ticket.exists():
++            saved = json.loads(ticket.read_text())
++            if (
++                saved.get("job") != self.job_id
++                or saved.get("action") != "HOLD"
++                or any(saved.get(k) != v for k, v in planner.inbox.binding.items())
++            ):
++                raise ValueError("hold belongs to another execution")
++            self.hold = saved
+         planner.capacity = self
+ 
++    def bind_checkpoint(self, retire, launch):
++        """Explicit opt-in. Bind while all original workers are still registered."""
++        if self.need or self.hold or getattr(self, "move", None) or self.activated:
++            raise ValueError("cannot change executor during handoff")
++        self.checkpoints = CheckpointRestart(self.planner, retire, launch)
++
+     def close(self):
+         self.queue.shutdown(wait=True, cancel_futures=True)
+ 
+@@ -107,7 +129,7 @@ class Coordination:
+         )
+ 
+     def poll(self):
+-        if self.need and not self.delivery:
++        if self.need and not self.delivery and not self.hold:
+             b = self.planner.inbox.binding
+             if (b["attempt"], b["epoch"]) != (self.need.attempt, self.need.epoch):
+                 raise ValueError("delivery from stale execution")
+@@ -163,6 +185,8 @@ class Coordination:
+             native=native,
+             allocation=allocation,
+             action="HOLD",
++            owner="operator",
++            next_check="reconcile native allocation and current workers before resuming",
+             monotonic_ns=time.monotonic_ns(),
+         )
+         self.record("escalated", **self.hold)
+@@ -170,12 +194,52 @@ class Coordination:
+ 
+         atomic_json(self.planner.root / "hold.json", self.hold)
+ 
++    def reconsider(self, facts):
++        """Revalidate a minimum request before the native readback can claim it."""
++        req = self.need
++        if not req or not req.minimum or self.hold or self.activated:
++            return
++        p = self.planner
++        surviving = tuple(
++            h for h in distinct(facts.hosts) if h not in p.resources.unavailable
++        )
++        point = facts.replay_from if self.needs_replay else facts.checkpoint
++        if (
++            not facts.conflict
++            and req.update == point
++            and self.origin == facts.hosts
++            and self.origin_exits == set(getattr(getattr(p, "view", None), "exits", ()))
++            and p.inbox.binding == dict(attempt=req.attempt, epoch=req.epoch)
++            and req.retained == surviving
++        ):
++            return
++        # Never release after activation, or when native ownership cannot be
++        # reconstructed. A successful abort still requires a new CM decision.
++        proof = self.delivery or dict(status="UNCONFIRMED")
++        try:
++            claim(
++                p.root,
++                req.request_id,
++                {"action": "withdraw", "request": req.request_id},
++            )
++            self.port.withdraw_need(req, self.delivery)
++            proof = dict(status="WITHDRAWN", allocation=list(req.retained))
++            self.record("withdrawn", request=req.request_id)
++        except Exception as exc:
++            self.record(
++                "withdrawal_unknown", request=req.request_id, error=type(exc).__name__
++            )
++        self.escalate("invalidated_request", req, proof, req.update)
++
+     def evaluate(self, facts, plan, benefit):
+         if benefit and benefit.get("quote_id"):
+             self.record("estimate", **benefit)
+         if self.hold:
+             return Plan(Action.WAIT, self.hold["reason"])
+         if self.need:
++            self.reconsider(facts)
++            if self.hold:
++                return Plan(Action.WAIT, self.hold["reason"])
+             if (
+                 self.delivery
+                 and self.delivery.get("survivors_only")
+@@ -191,6 +255,12 @@ class Coordination:
+         minimum, target = demand(plan, dp is not None and dp.request["minimum"] == 0)
+         if not target:
+             return
++        if (
++            not dp
++            and self.checkpoints is None
++            and getattr(self.port, "requires_executor", False) is True
++        ):
++            return Plan(Action.WAIT, "missing_checkpoint_executor")
+         if self.pending:
+             # Do not allow an in-flight quote to overwrite a grant in the single mailbox.
+             if not self.pending[1].done():
+@@ -199,6 +269,10 @@ class Coordination:
+         hosts = tuple(
+             h for h in dict.fromkeys(facts.hosts) if h not in p.resources.unavailable
+         )
++        if p.resources.owned is not None and set(hosts) != p.resources.owned:
++            # A failed job-local check cannot shrink Slurm membership. The
++            # scheduler must account for held nodes before accepting a claim.
++            return Plan(Action.WAIT, "reconcile_allocation")
+         if target != 1 or not hosts or (not dp and facts.checkpoint is None):
+             return
+         req = Request(
+@@ -211,6 +285,9 @@ class Coordination:
+             retained=hosts
+         )
+         self.need = req
++        self.origin = facts.hosts
++        self.origin_exits = set(getattr(getattr(p, "view", None), "exits", ()))
++        self.needs_replay = dp is not None
+         if not minimum:
+             # No public capacity is required. The DP policy already accepts
+             # NO_CAPACITY for a validated, equal-microbatch survivor layout.
+@@ -227,6 +304,108 @@ class Coordination:
+         self.record("submit", request=asdict(req), budget_ms=self.budget_ms)
+         self.port.submit(req, self.budget_ms)
+ 
++    def execute_checkpoint(self, plan):
++        """Same-host restart or one required replacement, using the CM plan."""
++        p, engine, req = self.planner, self.checkpoints, self.need
++        if (
++            self.hold
++            or not engine
++            or self.activated
++            or not plan
++            or plan != p.previous
++            or p.pending
++            or json.loads(p.path.read_text()) != plan
++            or plan["job"] != p.manager.job_name
++            or plan["scope"] != "whole_job"
++            or any(plan.get(k) != v for k, v in p.inbox.binding.items())
++            or tuple(plan["original"]) != engine.layout.hosts
++            or getattr(self, "move", None)
++        ):
++            raise ValueError("unauthorized checkpoint restart")
++        old, target = engine.layout.hosts, tuple(plan["target"])
++        engine.layout.check_target(target)
++        step = plan["from_step"]
++        if req:
++            if (
++                self.needs_replay
++                or (
++                    not req.minimum
++                    and not (
++                        self.delivery
++                        and self.delivery.get("local")
++                        and getattr(self, "owner", None)
++                    )
++                )
++                or not self.delivery
++                or self.delivery["status"] != "DELIVERED"
++                or req.update != step
++                or self.delivery["request"] != req.request_id
++                or req.attempt != plan["attempt"]
++                or req.epoch != plan["epoch"]
++                or plan["action"] != Action.REPLACE
++                or plan.get("request") != req.request_id
++                or set(old) - set(req.retained)
++                != set(p.resources.unavailable) & set(old)
++                or len(set(old) - set(req.retained)) != 1
++                or target
++                != tuple(
++                    h if h in req.retained else self.delivery["new_host"] for h in old
++                )
++            ):
++                raise ValueError("unmatched minimum grant")
++            receipt = self.delivery
++        else:
++            if plan["action"] != Action.RESTART or old != target:
++                raise ValueError("unauthorized local restart")
++            req = Request(
++                self.job_id,
++                **p.inbox.binding,
++                request_id=secrets.token_hex(8),
++                update=step,
++                minimum=0,
++                target=1,
++                retained=distinct(old)
++            )
++            receipt = dict(
++                status="LOCAL", allocation=list(p.resources.owned or req.retained)
++            )
++        claim(p.root, req.request_id if self.need else "local", plan)
++        try:
++            self.port.reconcile(req, receipt["allocation"])
++            if (
++                not set(target) <= set(receipt["allocation"])
++                or not set(target) <= p.resources.ready
++            ):
++                raise ValueError("ineligible target hosts")
++            self.activated = True
++            activation = dict(
++                job=self.job_id,
++                attempt=req.attempt,
++                epoch=req.epoch + 1,
++                request=req.request_id,
++                checkpoint=step,
++                hosts=list(target),
++            )
++            self.record("activate", plan=activation)
++            proof = engine.run(activation)
++            self.record("resumed", proof=proof)
++            reply = "LOCAL"
++            if self.need:
++                failed = next(i for i, h in enumerate(old) if h not in req.retained)
++                reply = self.port.acknowledge(
++                    dict(
++                        request=req.request_id,
++                        mode="replace",
++                        failed=failed,
++                        rank_to_host={str(i): h for i, h in enumerate(target)},
++                    )
++                )
++            self.record("verified", reply=reply, first=proof)
++            return proof
++        except Exception:
++            self.escalate("restart_unconfirmed", req, receipt, step)
++            raise
++
+     def _shrink_plan(self):
+         return Plan(
+             Action.SHRINK,
+@@ -265,6 +444,7 @@ class Coordination:
+             self.port.reconcile(self.need, self.need.retained)
+         elif self.delivery["status"] != "DELIVERED":
+             return None
++        claim(p.root, self.need.request_id, plan)
+         if p.dp.observe(dict(self.delivery, **p.inbox.binding)) != "ACTIVATE_DP":
+             raise ValueError("DP declined grant")
+         activation = p.dp.plan
+@@ -273,6 +453,7 @@ class Coordination:
+         ):
+             raise ValueError("CM and DP disagree on placement")
+         self.record("activate", plan=activation)
++        self.activated = True
+         return activation
+ 
+     def run_dp(self, activation, read):
+diff --git a/adapters/metastack/__init__.py b/adapters/metastack/__init__.py
+index e158a25..fa0e794 100644
+--- a/adapters/metastack/__init__.py
++++ b/adapters/metastack/__init__.py
+@@ -5,6 +5,9 @@ from ccld_sop.capacity import Quote
+ 
+ 
+ class MetaStack:
++    requires_executor = True
++    devices_per_host = 8  # Homogeneous whole-node pilot, as in the Slurm channel.
++
+     def __init__(self, slurm_mgr, hosts, attempt, epoch):
+         self.channel = slurm_mgr.recovery_channel(list(hosts))
+         self.submitted = None
+@@ -27,6 +30,16 @@ class MetaStack:
+             "scontrol", "update", "JobId=" + req.job_id, "Comment=" + msg
+         )
+ 
++    def refer(self, name, owned, ticket):
++        from .health import refer
++
++        return refer(self.channel, name, owned, ticket)
++
++    def disposition(self, name, ticket):
++        from .health import disposition
++
++        return disposition(self.channel.s, name, ticket)
++
+     def quote(self, request):
+         if request.minimum or self.channel.sent:
+             raise ValueError("quote requires an idle mailbox")
+@@ -57,6 +70,67 @@ class MetaStack:
+     def readback(self):
+         return self.channel.readback()
+ 
++    def _return(self, req, host, keep):
++        """Only shrink the verified allocation. Re-admission remains site-owned."""
++        if (
++            self.channel.sent != req.request_id
++            or not host
++            or host in keep
++            or len(set(keep)) != len(keep)
++            or not keep
++        ):
++            raise ValueError("invalid return")
++        self.reconcile(req, [*keep, host])
++        s = self.channel.s
++        node = s.fields(s.run("scontrol", "-o", "show", "node", host))
++        if node.get("Comment") != "SOP2/IN_USE/" + req.job_id:
++            raise ValueError("node is not held for return")
++        s.run("scontrol", "update", "JobId=" + req.job_id, "NodeList=" + ",".join(keep))
++        return self.channel.verify(keep)
++
++    def withdraw_need(self, req, receipt):
++        """Cancel an unstarted minimum request without initiating a transfer."""
++        ch = self.channel
++        if (
++            not self.submitted
++            or self.submitted[0] != req
++            or not req.minimum
++            or ch.sent != req.request_id
++            or (req.job_id, req.attempt, req.epoch) != self.scope
++        ):
++            raise ValueError("foreign minimum request")
++
++        def status():
++            words = ch.s.run("squeue", "-h", "-j", req.job_id, "-o", "%k").split(":")
++            if len(words) != 3 or words[1] != req.request_id:
++                raise ValueError("unknown request")
++            return words[0], words[2]
++
++        stage, slot = status()
++        if receipt is not None:
++            if (
++                stage != "DELIVERED"
++                or receipt.get("status") != stage
++                or receipt.get("request") != req.request_id
++                or receipt.get("new_host") != slot
++                or sorted(receipt.get("allocation", ()))
++                != sorted((*req.retained, slot))
++            ):
++                raise ValueError("unverified delivery")
++            self._return(req, slot, req.retained)
++        elif stage not in ("QUEUED", "OFFER", "NO_CAPACITY"):
++            raise ValueError("unconfirmed assignment")
++        if stage != "NO_CAPACITY":
++            ch.s.run(
++                "scontrol",
++                "update",
++                "JobId=" + req.job_id,
++                "Comment=SOP3:CANCEL:" + req.request_id,
++            )
++        if status()[0] != "NO_CAPACITY":
++            raise RuntimeError("withdrawal not confirmed")
++        ch.sent = self.submitted = None
++
+     def reconcile(self, request, allocation):
+         """Read the original allocation without issuing another claim."""
+         if (request.job_id, request.attempt, request.epoch) != self.scope:
+diff --git a/metastack/capacity.inc b/metastack/capacity.inc
+index f881305..7e4d8b1 100644
+--- a/metastack/capacity.inc
++++ b/metastack/capacity.inc
+@@ -38,7 +38,7 @@ static int _capacity(job_record_t *j, const char *msg)
+         for (int i=0; i<node_record_count; i++) {
+             node_record_t *n = node_record_table_ptr[i];
+             if (!_sop_idle(n) || !bit_test(j->part_ptr->node_bitmap, i)) continue;
+-            if (sop.health[i] == SOP_READY && ++ready > ahead && _eligible(n,j->job_id,0)) {
++            if (sop.health[i] == SOP_READY && _public_unit(n) && ++ready > ahead && _eligible(n,j->job_id,0)) {
+                 best = n;
+                 due = now;
+                 break;
+diff --git a/metastack/ccld_async.inc b/metastack/ccld_async.inc
+index e0f0aad..3246cb2 100644
+--- a/metastack/ccld_async.inc
++++ b/metastack/ccld_async.inc
+@@ -29,6 +29,8 @@ static struct {
+     sop_health_t health[SOP_LIMIT];
+     unsigned count, budget, guard, fixed;
+     uint64_t inspection[SOP_LIMIT], last_inspection;
++    /* An ordinary host under site review is never a new standby. */
++    char referral[SOP_LIMIT][17];
+     uint64_t window_ms;
+     unsigned ids[SOP_LIMIT],rigid[SOP_LIMIT],registered;
+     unsigned prev_target,prev_ready,prev_q,prev_wait,prev_n;
+@@ -98,6 +100,35 @@ static sop_req_t *_sop_parent(uint32_t id)
+         if (sop.queue[i].jid==id) return &sop.queue[i];
+     return NULL;
+ }
++/* Keep the capacity mailbox intact. Only the current owner can refer a
++ * live node. The normal site inspector settles this after native release. */
++static void _start_check(node_record_t *n)
++{
++    sop.last_inspection=MAX(_sop_now(),sop.last_inspection+1);
++    sop.inspection[n->index]=sop.last_inspection;
++}
++static int _refer(job_record_t *j,const char *body)
++{
++    char name[16],nonce[17];
++    int used=0;
++    if (!j->nodes || j->restart_cnt ||
++        sscanf(body,"%16[0-9a-f]:%15[^:]:%n",nonce,name,&used)!=2 ||
++        !used || strlen(nonce)!=16 || strcmp(body+used,j->nodes)) return EINVAL;
++    node_record_t *n=find_node_record(name);
++    if (!n || n->run_job_cnt!=1 || !bit_test(j->node_bitmap,n->index))
++        return EINVAL;
++    int k=n->index;
++    if (sop.referral[k][0])
++        return !strcmp(nonce,sop.referral[k])?SLURM_SUCCESS:EBUSY;
++    if (sop.health[k]!=SOP_NORMAL) return EBUSY;
++    memcpy(sop.referral[k],nonce,sizeof(nonce));
++    _start_check(n);
++    _sop_set(n,SOP_CHECKING,j->job_id,"owner_referral");
++    xfree(n->comment);
++    n->comment=xstrdup_printf("SOP2/CHECKING/%llu/%s",
++        (unsigned long long)sop.inspection[k],nonce);
++    return SLURM_SUCCESS;
++}
+ static sop_req_t *_sop_donor(uint32_t id)
+ {
+     for (unsigned i=0;i<sop.count;i++)
+@@ -376,7 +407,7 @@ extern void ccld_async_tick(void)
+             j=find_job_record(r->jid);
+             for (int k=0;k<node_record_count;k++) {
+                 node_record_t *n=node_record_table_ptr[k];
+-                if (sop.health[k]!=SOP_READY || !_sop_idle(n) ||
++                if (sop.health[k]!=SOP_READY || !_sop_idle(n) || !_eligible(n,r->jid,r->minimum) ||
+                     !bit_test(j->part_ptr->node_bitmap,k)) continue;
+                 free_count++;
+                 if (!slot) slot=n;
+@@ -409,7 +440,7 @@ extern int ccld_node_command(update_node_msg_t *msg)
+     _sop_config();
+     h=sop.health[n->index];
+     for (int i=0;i<node_record_count;i++)
+-        if (sop.health[i]!=SOP_NORMAL) enrolled++;
++        if (sop.health[i]!=SOP_NORMAL && !sop.referral[i][0]) enrolled++;
+     if (!strncmp(op,"PRESSURE:",9)) return _pressure_report(op+9);
+     if (!strcmp(op,"PULSE") && (_rs_enabled() || _joint())) {
+         ccld_async_tick();
+@@ -425,7 +456,8 @@ extern int ccld_node_command(update_node_msg_t *msg)
+             return EINVAL;
+         op+=len;
+     }
+-    if (!strncmp(op,"REVIEW:",7) && h==SOP_CHECKING && _sop_idle(n)) {
++    char *ticket=sop.referral[n->index];
++    if (!strncmp(op,"REVIEW:",7) && h==SOP_CHECKING && _sop_idle(n) && !ticket[0]) {
+         int used=0;
+         unsigned expected;
+         if (sscanf(op+7,"%6u%n",&expected,&used)!=1 || !used || op[7+used] ||
+@@ -440,13 +472,12 @@ extern int ccld_node_command(update_node_msg_t *msg)
+         ((h==SOP_NORMAL && enrolled<sop.budget) || h==SOP_QUARANTINED || h==SOP_SUSPECT))
+     {
+         /* Global within this controller, including two checks in one tick. */
+-        sop.last_inspection=MAX(_sop_now(),sop.last_inspection+1);
+-        sop.inspection[n->index]=sop.last_inspection;
++        _start_check(n);
+         next=SOP_CHECKING;
+     }
+     else if (!strcmp(op,"PASS") && h==SOP_CHECKING && _sop_idle(n))
+-        next=SOP_READY;
+-    else if (!strcmp(op,"FAIL") && h==SOP_CHECKING)
++        next=ticket[0]?SOP_NORMAL:SOP_READY;
++    else if (!strcmp(op,"FAIL") && h==SOP_CHECKING && (!ticket[0] || _sop_idle(n)))
+         next=SOP_QUARANTINED;
+     else if (!strcmp(op,"SUSPECT") && (h==SOP_READY || h==SOP_LEASED) && !n->run_job_cnt)
+         next=SOP_SUSPECT;
+@@ -454,6 +485,12 @@ extern int ccld_node_command(update_node_msg_t *msg)
+     if (next!=SOP_CHECKING) sop.inspection[n->index]=0;
+     review_until[n->index]=0;
+     _sop_set(n,next,0,op);
++    if (ticket[0]) {
++        xfree(n->comment);
++        n->comment=xstrdup_printf("SOP2/%s/%llu/%s",sop_states[next],
++            (unsigned long long)sop.inspection[n->index],ticket);
++        if (next==SOP_NORMAL) ticket[0]='\0';
++    }
+     if (next==SOP_READY) _live_refill(n);
+     ccld_async_tick();
+     return SLURM_SUCCESS;
+@@ -466,11 +503,15 @@ static int _sop_intent(job_record_t *j,const char *msg)
+     int used=0;
+     char nonce[17];
+     if (!IS_JOB_RUNNING(j) || !j->node_bitmap) return EINVAL;
++    if (!strncmp(msg,"SOP3:REVIEW:",12)) return _refer(j,msg+12);
+     if (_standby_mode()) {
+         _sop_config();
+         if (!strncmp(msg,"SOP3:TAKE:",10)) return _take(j,msg+10);
+-        if (!strncmp(msg,"SOP3:RISK:",10)) return _register_owner(j,msg+10);
+-        if (!strncmp(msg,"SOP3:GIVE:",10)) return _give(j,msg+10);
++        if (!strncmp(msg,"SOP3:RISK:",10)) return _register_owner(j,msg+10,false);
++        if (!strncmp(msg,"SOP3:RENEW:",11)) return _register_owner(j,msg+11,true);
++        if (!strncmp(msg,"SOP3:COVER:",11)) return _cover(j,msg+11);
++        if (!strncmp(msg,"SOP3:GIVE:",10)) return _give(j,msg+10,false);
++        if (!strncmp(msg,"SOP3:GIVE_HARD:",15)) return _give(j,msg+15,true);
+         if (!strncmp(msg,"SOP3:LOCAL:",11)) return _local_commit(j,msg+11);
+         _guard();
+     }
+diff --git a/metastack/joint.inc b/metastack/joint.inc
+index 463522c..1eb57dd 100644
+--- a/metastack/joint.inc
++++ b/metastack/joint.inc
+@@ -113,7 +113,8 @@ static void _joint_dispatch(uint64_t now)
+ {
+     unsigned ready=0;
+     for (int k=0;k<node_record_count;k++)
+-        if (sop.health[k]==SOP_READY && _sop_idle(node_record_table_ptr[k])) ready++;
++        if (sop.health[k]==SOP_READY && _sop_idle(node_record_table_ptr[k]) &&
++            _public_unit(node_record_table_ptr[k])) ready++;
+     if (_gp_mode("adaptive")) {
+         static unsigned last_rev, last_ready, last_guard;
+         if (last_rev!=pressure.revision || last_ready!=ready || last_guard!=sop.guard) {
+@@ -127,9 +128,11 @@ static void _joint_dispatch(uint64_t now)
+     }
+     standby_t *loan=_pending_loan();
+     int first=loan?loan->spare->index:0;
+-    for (int i=0;i<node_record_count && ready>sop.guard;i++) {
++    for (int i=0;i<node_record_count;i++) {
+         int k=(first+i)%node_record_count;
+         node_record_t *n=node_record_table_ptr[k];
++        bool public_slot=_public_unit(n);
++        if (ready<sop.guard || (public_slot && ready==sop.guard)) continue;
+         if (sop.health[k]!=SOP_READY || !_sop_idle(n)) continue;
+         unsigned ordinary,best=0,tier=0;
+         sop_req_t *choice=NULL;
+@@ -165,7 +168,7 @@ static void _joint_dispatch(uint64_t now)
+         if (move_first) _offer(choice,n,now);
+         else if (_eligible(n,b->job_id,0)) _lend(b,n,now);
+         else continue;
+-        ready--;
++        if (public_slot) ready--;
+     }
+     if (_standby_mode()) _seek_consent();
+ }
+@@ -231,7 +234,8 @@ static int _move(job_record_t *j,const char *msg,sop_req_t *r)
+ 
+ static int _withdraw(sop_req_t *r,const char *nonce)
+ {
+-    if (!_joint() || !r || !r->source || strcmp(nonce,r->nonce)) return EINVAL;
++    if (!_joint() || !r || (!r->source && !(r->minimum && r->membership)) ||
++        strcmp(nonce,r->nonce)) return EINVAL;
+     if (r->stage==SOP_DECLINED) return SLURM_SUCCESS;
+     if (r->stage==SOP_OFFER && _sop_idle(r->slot) &&
+         sop.health[r->slot->index]==SOP_LEASED)
+diff --git a/metastack/standby.inc b/metastack/standby.inc
+index 5f600cb..9cc90af 100644
+--- a/metastack/standby.inc
++++ b/metastack/standby.inc
+@@ -8,19 +8,25 @@ typedef struct {
+     unsigned members;
+     node_record_t *spare;
+     bool rigid, lendable, local, settled, withdrawn;
++    bool allow_hard, retired, dedicated_due;
+ } standby_t;
+ static standby_t registrations[SOP_LIMIT];
+ static unsigned registrations_n;
+ static standby_t *_registration(uint32_t jid)
+ {
+     for (unsigned i=0;i<registrations_n;i++)
+-        if (registrations[i].owner==jid) return &registrations[i];
++        if (registrations[i].owner==jid && !registrations[i].retired) return &registrations[i];
+     return NULL;
+ }
++static bool _busy(uint32_t jid)
++{
++    sop_req_t *r=_sop_parent(jid);
++    return r && r->stage!=SOP_ACK && r->stage!=SOP_DECLINED;
++}
+ static bool _private(standby_t *p,job_record_t *j)
+ {
+     node_record_t *n=p->spare;
+-    return n && !p->consent && !p->taken[0] && !p->local && !j->restart_cnt &&
++    return n && !p->retired && !p->consent && !p->taken[0] && !p->local && !j->restart_cnt &&
+         j->nodes && !strcmp(j->nodes,p->membership) && j->node_bitmap &&
+         bit_test(j->node_bitmap,n->index) && sop.health[n->index]==SOP_IN_USE &&
+         n->run_job_cnt==1 && !IS_NODE_DRAIN(n) && !IS_NODE_DOWN(n) &&
+@@ -34,7 +40,7 @@ static unsigned _exposure(const standby_t *release)
+     for (unsigned i=0;i<registrations_n;i++) {
+         standby_t *p=registrations+i;
+         job_record_t *j=find_job_record(p->owner);
+-        if (p->rigid && j && IS_JOB_RUNNING(j) && (p==release || !_private(p,j)))
++        if (!p->retired && p->rigid && j && IS_JOB_RUNNING(j) && (p==release || !_private(p,j)))
+             exposed++;
+     }
+     return exposed;
+@@ -69,25 +75,55 @@ static void _owner_reply(job_record_t *j,standby_t *p,const char *action)
+         j->job_id,action,p->version,p->spare?p->spare->name:"none",p->asked,
+         (unsigned long long)_sop_now());
+ }
+-static int _register_owner(job_record_t *j,const char *body)
++/* The active CM may read the actual recipient without overwriting a pending
++ * offer. Consumption and restoration of private cover are separate events. */
++static int _cover(job_record_t *j,const char *version)
++{
++    standby_t *p=_registration(j->job_id);
++    if (!p || strcmp(version,p->version) || _busy(j->job_id) || j->restart_cnt ||
++        (p->asked && !p->consent)) return EINVAL;
++    const char *state=_private(p,j)?"PRIVATE":
++        ((p->dedicated_due || p->spare)?"PENDING":"SHARED");
++    xfree(j->comment);
++    j->comment=xstrdup_printf("%s:%s:%s:%u",state,p->version,
++        p->spare?p->spare->name:"none",p->borrower);
++    last_job_update=time(NULL);
++    return SLURM_SUCCESS;
++}
++static int _register_owner(job_record_t *j,const char *body,bool renew)
+ {
+     unsigned minimum,allow;
+     int end=0;
+     char nonce[17],name[16];
+-    if (_sop_parent(j->job_id) || !j->nodes || j->restart_cnt ||
++    standby_t *old=_registration(j->job_id);
++    if (renew) {
++        if (!old || strncmp(body,old->version,16) || body[16]!=':' ||
++            (old->spare && !old->local &&
++              !(old->settled && (old->borrower || old->withdrawn)))) return EINVAL;
++        body+=17;
++    }
++    if (_busy(j->job_id) || !j->nodes || j->restart_cnt ||
+         sscanf(body,"%16[0-9a-f]:%1u:%1u:%15[^:]:%n",nonce,&minimum,&allow,name,&end)!=4 ||
+         !end || strlen(nonce)!=16 || minimum>1 || allow>1 || strcmp(body+end,j->nodes))
+         return EINVAL;
+     node_record_t *n=strcmp(name,"none")?find_node_record(name):NULL;
+     if (!n && (allow || strcmp(name,"none"))) return EINVAL;
+-    standby_t *p=_registration(j->job_id);
+-    if (p) return !strcmp(nonce,p->version) && p->spare==n && p->rigid==minimum &&
++    standby_t *p=old;
++    if (p && !renew) return !strcmp(nonce,p->version) && p->spare==n && p->rigid==minimum &&
+         p->lendable==allow && !strcmp(j->nodes,p->membership) ? SLURM_SUCCESS:EINVAL;
++    for (unsigned i=0;i<registrations_n;i++)
++        if (registrations[i].owner==j->job_id && !strcmp(nonce,registrations[i].version))
++            return EINVAL;
+     if (registrations_n>=SOP_LIMIT) return EINVAL;
+     if (n && (sop.health[n->index]!=SOP_NORMAL || !bit_test(j->node_bitmap,n->index) ||
+         n->run_job_cnt!=1 || IS_NODE_DOWN(n) || IS_NODE_DRAIN(n) ||
+         IS_NODE_COMPLETING(n) || bit_set_count(j->node_bitmap)<2)) return EINVAL;
+     p=&registrations[registrations_n++];
++    /* Keep prior nonces immutable while their refill samples are open. */
++    if (old) {
++        old->retired=true;
++        p->dedicated_due=!n && (old->spare || old->dedicated_due);
++    }
+     p->owner=j->job_id;
+     p->spare=n;
+     p->rigid=minimum;
+@@ -103,16 +139,18 @@ static int _register_owner(job_record_t *j,const char *body)
+ 
+ /* No match if physical cover is absent or a hard request is waiting.
+  * An unclaimed YIELD never removes the owner's right of local use. */
++static bool _public_unit(node_record_t *);
+ static job_record_t *_borrow_candidate(standby_t *p)
+ {
+     job_record_t *owner=find_job_record(p->owner);
+     if (!p->lendable || !owner || !IS_JOB_RUNNING(owner) || !_private(p,owner) ||
+-        _sop_parent(p->owner)) return NULL;
++        _busy(p->owner)) return NULL;
+     for (unsigned i=0;i<sop.count;i++)
+         if (sop.queue[i].stage==SOP_WAIT && sop.queue[i].minimum) return NULL;
+     unsigned cover=0,work;
+     for (int i=0;i<node_record_count;i++)
+-        if (sop.health[i]==SOP_READY && _sop_idle(node_record_table_ptr[i])) cover++;
++        if (sop.health[i]==SOP_READY && _sop_idle(node_record_table_ptr[i]) &&
++            _public_unit(node_record_table_ptr[i])) cover++;
+     if (!cover || cover>sop.guard) return NULL;
+     if (_gp_mode("adaptive") && ((!sop.fixed && !pressure.count) || cover<_standby_floor(p)))
+         return NULL;
+@@ -121,21 +159,28 @@ static job_record_t *_borrow_candidate(standby_t *p)
+ }
+ /* A consent is a one-use grant for this registration and peer. A cancelled
+  * peer does not convert a dedicated node to unowned surplus. Until settlement
+- * or owner exit it can still serve a hard need. All callers hold both locks. */
++ * or owner exit, only the owner and explicitly authorized peers are eligible. */
+ static standby_t *_binding(node_record_t *n)
+ {
+     for (unsigned i=registrations_n;i-- > 0;) {
+         standby_t *p=registrations+i;
+-        if (p->spare!=n || !p->consent || (p->settled && (p->borrower || p->withdrawn))) continue;
++        if (p->retired || p->spare!=n || !p->consent ||
++            (p->settled && (p->borrower || p->withdrawn))) continue;
+         job_record_t *j=find_job_record(p->owner);
+         if (j && !IS_JOB_FINISHED(j)) return p;
+     }
+     return NULL;
+ }
++static bool _public_unit(node_record_t *n)
++{
++    standby_t *p=_binding(n);
++    return !p || (p->allow_hard && !p->borrower);
++}
+ static bool _eligible(node_record_t *n,uint32_t jid,unsigned minimum)
+ {
+     standby_t *p=_binding(n);
+-    return minimum || !p || (!p->withdrawn && !p->borrower && p->consent==jid);
++    if (minimum) return !p || p->owner==jid || (p->allow_hard && !p->borrower);
++    return !p || (!p->withdrawn && !p->borrower && p->consent==jid);
+ }
+ /* Prefer the named node even when a public node sorts before it. */
+ static standby_t *_pending_loan(void)
+@@ -149,7 +194,7 @@ static standby_t *_pending_loan(void)
+         if (owner->node_bitmap && bit_test(owner->node_bitmap,p->spare->index)) return p;
+         /* Don't overwrite a running owner's NEED/DELIVERED mailbox. */
+         p->withdrawn=true;
+-        if (!_sop_parent(p->owner)) _owner_reply(owner,p,"WITHDRAWN");
++        if (!_busy(p->owner)) _owner_reply(owner,p,"WITHDRAWN");
+         info("SOP_ASYNC withdrawn owner=%u version=%s peer=%u node=%s",
+              p->owner,p->version,p->consent,p->spare->name);
+     }
+@@ -162,7 +207,7 @@ static void _seek_consent(void)
+         standby_t *p=registrations+i;
+ 
+         job_record_t *b=_borrow_candidate(p);
+-        if (!b && p->asked && !p->consent && !_sop_parent(p->owner)) {
++        if (!b && p->asked && !p->consent && !_busy(p->owner)) {
+             job_record_t *peer=find_job_record(p->asked);
+             if (!peer || !IS_JOB_PENDING(peer)) p->asked=0;
+         }
+@@ -174,7 +219,7 @@ static void _seek_consent(void)
+         break;
+     }
+ }
+-static int _give(job_record_t *j,const char *body)
++static int _give(job_record_t *j,const char *body,bool allow_hard)
+ {
+     char nonce[17],name[16];
+     unsigned peer;
+@@ -192,6 +237,7 @@ static int _give(job_record_t *j,const char *body)
+         return SLURM_SUCCESS;
+     }
+     p->consent=peer;
++    p->allow_hard=allow_hard;
+     _owner_reply(j,p,"CONSENT");
+     _guard();
+     return SLURM_SUCCESS;
+@@ -221,7 +267,7 @@ static int _take(job_record_t *j,const char *body)
+     char version[17],nonce[17];
+     int end=0;
+     if (!sop.window_ms || !p || !p->spare || p->consent || !p->rigid ||
+-        _sop_parent(j->job_id) || j->restart_cnt || !j->nodes ||
++        _busy(j->job_id) || j->restart_cnt || !j->nodes ||
+         sscanf(body,"%16[0-9a-f]:%16[0-9a-f]:%n",version,nonce,&end)!=2 ||
+         !end || strcmp(version,p->version) || strlen(nonce)!=16 ||
+         strcmp(body+end,j->nodes) || !bit_test(j->node_bitmap,p->spare->index) ||
+@@ -238,7 +284,7 @@ static int _take(job_record_t *j,const char *body)
+ static int _local_commit(job_record_t *j,const char *body)
+ {
+     standby_t *p=_registration(j->job_id);
+-    if (!p || !p->spare || p->consent || _sop_parent(j->job_id) ||
++    if (!p || !p->spare || p->consent || _busy(j->job_id) ||
+         j->restart_cnt || strcmp(p->version,body) ||
+         !bit_test(j->node_bitmap,p->spare->index)) return EINVAL;
+     if (sop.window_ms && p->rigid && !p->taken[0]) return EINVAL;
+diff --git a/adapters/metastack/shared.py b/adapters/metastack/shared.py
+index 2c18a1e..cd7734f 100644
+--- a/adapters/metastack/shared.py
++++ b/adapters/metastack/shared.py
+@@ -59,18 +59,6 @@ class Shared(MetaStack):
+ 
+     def release(self, req, host, keep):
+         """Shrink the verified parent. The controller, not CM, clears health."""
+-        if (
+-            req.minimum
+-            or self.channel.sent != req.request_id
+-            or host in keep
+-            or len(set(keep)) != len(keep)
+-            or not keep
+-        ):
++        if req.minimum:
+             raise ValueError("invalid shrink")
+-        self.channel.verify([*keep, host])
+-        s = self.channel.s
+-        node = s.fields(s.run("scontrol", "-o", "show", "node", host))
+-        if node.get("Comment") != "SOP2/IN_USE/" + req.job_id:
+-            raise ValueError("node is not held for return")
+-        s.run("scontrol", "update", "JobId=" + req.job_id, "NodeList=" + ",".join(keep))
+-        return self.channel.verify(keep)
++        return self._return(req, host, keep)
+diff --git a/adapters/metastack/standby.py b/adapters/metastack/standby.py
+index cd92903..51ec440 100644
+--- a/adapters/metastack/standby.py
++++ b/adapters/metastack/standby.py
+@@ -1,25 +1,32 @@
+ """Extra operations for opt-in private Slurm standby registrations."""
+ 
+ import os
++import re
+ import secrets
+ from .shared import Shared
+ 
+ 
+ class Standby(Shared):
+     local = None
++    verified = None
+ 
+     def withdrawn(self, peer):
+-        action, other = self._reply("CONSENT", "WITHDRAWN")
++        action, other = self._reply("CONSENT", "WITHDRAWN", "PENDING")
++        if action == "PENDING":
++            return False
+         if other != peer:
+             raise ValueError("foreign loan")
+         return action == "WITHDRAWN"
+ 
+-    def register(self, active, minimum, allow):
++    def register(self, active, minimum, allow, *, previous=None):
+         ch = self.channel
+-        self.active = list(active)
+-        spare = set(ch.initial) - set(active)
++        self.active = list(dict.fromkeys(active))
++        if previous is not None and not re.fullmatch("[0-9a-f]{16}", previous):
++            raise ValueError("invalid previous registration")
++        spare = set(ch.initial) - set(self.active)
+         if (
+-            not set(active) <= set(ch.initial)
++            not self.active
++            or not set(self.active) <= set(ch.initial)
+             or len(spare) > 1
+             or (allow and not spare)
+         ):
+@@ -31,8 +38,9 @@ class Standby(Shared):
+         state = ch.verify(ch.initial)
+         if self.spare:
+             self._check_spare(registered=False)
++        op = "RISK" if previous is None else "RENEW:" + previous
+         self._write(
+-            f"SOP3:RISK:{self.version}:{int(minimum)}:{int(allow)}:{self.spare or 'none'}:"
++            f"SOP3:{op}:{self.version}:{int(minimum)}:{int(allow)}:{self.spare or 'none'}:"
+             + state["NodeList"]
+         )
+         self._reply("REGISTERED")
+@@ -73,18 +81,34 @@ class Standby(Shared):
+         return msg[0], msg[3]
+ 
+     def proposal(self):
+-        action, peer = self._reply("REGISTERED", "YIELD", "RETAIN")
++        action, peer = self._reply(
++            "REGISTERED", "YIELD", "RETAIN", "PRIVATE", "SHARED", "PENDING"
++        )
+         if action == "YIELD":
+             return peer
+ 
+-    def give(self, peer):
++    def protection(self):
++        """Explicit read after settlement. Never race a pending transfer."""
++        if self.channel.sent and self.channel.sent != self.verified:
++            raise ValueError("pending capacity operation")
++        self._write("SOP3:COVER:" + self.version)
++        status, peer = self._reply("PRIVATE", "PENDING", "SHARED")
++        return dict(
++            version=self.version,
++            status=status,
++            actual=peer if peer != "0" else None,
++            node=self.spare if status == "PRIVATE" else None,
++        )
++
++    def give(self, peer, *, allow_hard=False):
+         ch = self.channel
+         if ch.sent or not self.spare or self.spare in self.active:
+             raise ValueError("busy or missing standby")
+         state = ch.verify([*self.active, self.spare])
+         self._check_spare()
++        op = "GIVE_HARD" if allow_hard else "GIVE"
+         self._write(
+-            f"SOP3:GIVE:{self.version}:{self.spare}:{peer}:" + state["NodeList"]
++            f"SOP3:{op}:{self.version}:{self.spare}:{peer}:" + state["NodeList"]
+         )
+         action, other = self._reply("CONSENT", "RETAIN")
+         if action == "RETAIN":
+@@ -134,13 +158,15 @@ class Standby(Shared):
+ 
+     def acknowledge(self, plan):
+         if self.local is None:
+-            return super().acknowledge(plan)
++            result = super().acknowledge(plan)
++            self.verified = plan["request"]
++            return result
+         if (
+             plan["request"] != self.local
+             or plan["rank_to_host"][str(plan["failed"])] != self.spare
+         ):
+             raise ValueError("wrong local activation")
+-        self.channel.verify(list(plan["rank_to_host"].values()))
++        self.channel.verify(sorted(set(plan["rank_to_host"].values())))
+         self._check_spare()
+         self._write("SOP3:LOCAL:" + self.version)
+         self._reply("LOCAL")
+diff --git a/adapters/observation.py b/adapters/observation.py
+index 30ca825..afd7486 100644
+--- a/adapters/observation.py
++++ b/adapters/observation.py
+@@ -109,3 +109,95 @@ class Coverage:
+             watermark_mismatch=behind,
+             log_ahead=log_ahead,
+         )
++
++
++class TrainingReview:
++    """Check throughput after a slow signal even if no transport replay occurred.
++
++    Only opt in for a fixed-work profile. Two consecutive windows use the same
++    settings as the transport observer. This report never authorizes a move.
++    """
++
++    def __init__(self, observer, reference_ms):
++        from collections import deque
++        from math import isfinite
++
++        if reference_ms is not None and (
++            type(reference_ms) not in (int, float)
++            or not isfinite(reference_ms)
++            or reference_ms <= 0
++        ):
++            raise ValueError("invalid step-time reference")
++        self.reference = reference_ms
++        self.window, self.threshold = observer.window, observer.threshold
++        self.rows = deque(maxlen=2 * self.window + 1)
++        self.signal = None
++        self.since = None
++
++    def observe(self, row):
++        from math import isfinite
++
++        step, elapsed, samples = (
++            row.get(k) for k in ("cur_iter", "iter_time_ms", "consumed_samples")
++        )
++        if type(step) is not int or self.rows and step <= self.rows[-1][0]:
++            return
++        if (
++            row.get("skipped_iterations") != 0
++            or type(samples) is not int
++            or type(elapsed) not in (int, float)
++            or not isfinite(elapsed)
++            or elapsed <= 0
++            or row.get("is_ckpt")
++        ):
++            self.rows.clear()
++            return
++        if self.rows and self.rows[-1][0] + 1 != step:
++            self.rows.clear()
++        self.rows.append((step, samples, elapsed))
++
++    def check(self, view, health):
++        signal = (view.last_slow, next(reversed(view.skews.values()), None))
++        steps = view.steps
++        current = steps.updated if steps else None
++        if signal == (None, None) and not self.reference:
++            return
++        if signal != self.signal:
++            self.since = (current or 0) if any(signal) else 0
++            self.signal = signal
++        if (
++            health.get("performance") == "observed"
++            and health.get("training")
++            and len(health.get("windows", ())) >= 2
++            and health["windows"][-2]["first"] > self.since
++        ):
++            return dict(state=health["training"], source="transport_windows")
++        if (
++            not self.reference
++            or len(self.rows) < self.rows.maxlen
++            or not steps
++            or steps.issue
++            or steps.updated != steps.common
++            or self.rows[-1][:2] != (current, steps.samples)
++            or self.rows[0][0] < self.since
++        ):
++            if any(signal):
++                return dict(state="insufficient", source="training_log")
++            return
++        points = list(self.rows)
++        increments = {b[1] - a[1] for a, b in zip(points, points[1:])}
++        if len(increments) != 1 or min(increments) <= 0:
++            return dict(state="insufficient", source="training_log")
++        losses = [
++            1
++            - self.reference
++            * self.window
++            / sum(x[2] for x in points[i : i + self.window])
++            for i in (1, self.window + 1)
++        ]
++        state = (
++            "degraded"
++            if min(losses) >= self.threshold
++            else ("stable" if max(losses) < self.threshold else "inconclusive")
++        )
++        return dict(state=state, source="training_log", last=current, losses=losses)
+diff --git a/adapters/performance.py b/adapters/performance.py
+index e5e0008..b82dbc9 100644
+--- a/adapters/performance.py
++++ b/adapters/performance.py
+@@ -204,7 +204,8 @@ def consider(planner, facts, health, plan, now):
+         mandatory = decide(replace(facts, checkpoint=ckpt), inventory)
+         if mandatory.action != Action.CONTINUE:
+             # Retain the hard evidence even if the optional offer disappears.
+-            planner.down.update(set(facts.hosts) & inventory.unavailable)
++            planner.down.update(set(facts.hosts) & inventory.check_failed)
++            planner.refresh = True
+             planner.probe_key = "mandatory"
+             return mandatory, dict(report, verdict="mandatory_recovery")
+         if (
+diff --git a/adapters/resources.py b/adapters/resources.py
+index 475537b..0b2008a 100644
+--- a/adapters/resources.py
++++ b/adapters/resources.py
+@@ -4,6 +4,21 @@ from tempfile import NamedTemporaryFile
+ from ccld_sop.policy import Resources
+ 
+ 
++def inspect_hosts(detector, hosts):
++    """Require a complete partition. A broken probe is never a negative test."""
++    with NamedTemporaryFile(mode="w") as stream:
++        stream.writelines(h + "\n" for h in hosts)
++        stream.flush()
++        passed, failed, valid = detector.run_nhc(stream.name)
++    if (
++        not valid
++        or set(passed) & set(failed)
++        or set(passed) | set(failed) != set(hosts)
++    ):
++        return None
++    return frozenset(passed), frozenset(failed)
++
++
+ def recheck(manager, hosts, down):
+     """Only probe the current job's own hosts. Unknown is different from failed."""
+     pool = manager.ctx.node_pool_proxy
+@@ -25,21 +40,13 @@ def recheck(manager, hosts, down):
+     # This pool is job-local. Do not include ranks on a loan or inactive grants.
+     scoped = (local & owned) - unavailable
+     candidates = [n for n in dict.fromkeys([*hosts, *spares]) if n in scoped]
+-    if not candidates:
+-        return Resources(unavailable=frozenset(unavailable))
+-    with NamedTemporaryFile(mode="w") as stream:
+-        stream.writelines(h + "\n" for h in candidates)
+-        stream.flush()
+-        passed, failed, valid = pool.detector.run_nhc(stream.name)
+-    if (
+-        not valid
+-        or set(passed) & set(failed)
+-        or set(passed) | set(failed) != set(candidates)
+-    ):
+-        return Resources(unavailable=frozenset(unavailable))
++    inspected = inspect_hosts(pool.detector, candidates) if candidates else None
++    passed, failed = inspected or (frozenset(), frozenset())
+     unavailable.update(failed)
+     return Resources(
+-        frozenset(passed),
++        passed,
+         frozenset(unavailable),
+         tuple(h for h in spares if h in passed),
++        frozenset(owned),
++        failed | (frozenset(down) & owned),
+     )
+diff --git a/adapters/sharing.py b/adapters/sharing.py
+index 6b6624f..4f91cf0 100644
+--- a/adapters/sharing.py
++++ b/adapters/sharing.py
+@@ -1,14 +1,13 @@
+ """CM extension for a running task that can complete without a grant."""
+ 
+ from dataclasses import asdict
+-import json
+-import os
+ import secrets
+ 
+ from ccld_sop.capacity import Request
+ from ccld_sop.opportunity import SharedCapacity, Work
+ from ccld_sop.policy import Action
+ from .coordination import Coordination
++from .checkpoints import claim, distinct
+ 
+ 
+ class Sharing(Coordination):
+@@ -27,6 +26,8 @@ class Sharing(Coordination):
+         return quote.ready_in_s
+ 
+     def poll(self):
++        if self.hold or self.activated:
++            return
+         if not self.move:
+             return super().poll()
+         if not self.grant:
+@@ -61,11 +62,18 @@ class Sharing(Coordination):
+ 
+     def evaluate(self, facts, plan, benefit):
+         self.approval = None
++        if self.activated:
++            return
+         if self.hold:
+             return super().evaluate(facts, plan, benefit)
+         if self.grant:
+             # A grant is insufficient if evidence or benefit has changed.
+             if not benefit or benefit["verdict"] != "replace":
++                claim(
++                    self.planner.root,
++                    self.move.request_id,
++                    {"action": "return", "request": self.move.request_id},
++                )
+                 self.record(
+                     "abandon",
+                     request=self.move.request_id,
+@@ -97,6 +105,7 @@ class Sharing(Coordination):
+         source = self.profile.get("bottleneck_host")
+         ok = (
+             plan.action == Action.CONTINUE
++            and (self.checkpoints or len(distinct(facts.hosts)) == len(facts.hosts))
+             and benefit
+             and benefit["verdict"] == "optional_gain"
+             and source in facts.hosts
+@@ -158,7 +167,7 @@ class Sharing(Coordination):
+             )
+             self.priced = key
+ 
+-    def handover(self, plan, restart):
++    def handover(self, plan, restart=None):
+         """The CM serializes plan changes. Competing launches must claim once."""
+         req, approval = self.move, self.approval
+         if self.hold or (self.planner.root / "hold.json").exists():
+@@ -177,25 +186,31 @@ class Sharing(Coordination):
+             or (approval["attempt"], approval["epoch"]) != (req.attempt, req.epoch)
+             or approval["action"] != Action.REPLACE
+             or approval["reason"] != "earlier_completion"
+-            or tuple(approval["original"]) != req.retained
++            or distinct(approval["original"]) != req.retained
+             or self.source not in req.retained
+             or approval["target"]
+-            != [self.grant["new_host"] if h == self.source else h for h in req.retained]
+-            or sorted([*approval["target"], self.source])
++            != [
++                self.grant["new_host"] if h == self.source else h
++                for h in approval["original"]
++            ]
++            or sorted([*distinct(approval["target"]), self.source])
+             != sorted(self.grant["allocation"])
++            or (
++                not self.checkpoints
++                and (not restart or tuple(approval["original"]) != req.retained)
++            )
++            or (
++                self.checkpoints
++                and tuple(approval["original"]) != self.checkpoints.layout.hosts
++            )
+         ):
+             raise ValueError("unauthorized handover")
+         # Exclusive creation blocks a second CM reading the same operation
+         # directory. A partial marker means unknown outcome, never permission.
+-        marker = self.planner.root / f"handover-{req.request_id}.json"
+-        try:
+-            with marker.open("x") as f:
+-                json.dump(approval, f)
+-                f.flush()
+-                os.fsync(f.fileno())
+-        except FileExistsError as exc:
+-            raise ValueError("handover already claimed") from exc
++        claim(self.planner.root, req.request_id, approval)
+         try:
++            self.port.reconcile(req, self.grant["allocation"])
++            self.activated = True
+             self._execute_handover(req, approval, restart)
+         except Exception:
+             self.escalate(
+@@ -214,6 +229,25 @@ class Sharing(Coordination):
+             checkpoint=plan["from_step"],
+         )
+         self.record("activate", plan=activation)
++        if self.checkpoints:
++            self.record("resumed", proof=self.checkpoints.run(activation))
++        else:
++            self._verify_replicas(req, activation, restart)
++        ack = dict(
++            request=req.request_id,
++            mode="replace",
++            failed=plan["original"].index(self.source),
++            rank_to_host={str(i): h for i, h in enumerate(target)},
++        )
++        self.record("verified", reply=self.port.acknowledge(ack))
++        self.record(
++            "release",
++            node=self.source,
++            kept=self.port.release(req, self.source, list(distinct(target))),
++        )
++
++    def _verify_replicas(self, req, activation, restart):
++        target = activation["hosts"]
+         proofs = restart(activation)
+         if (
+             sorted(x["rank"] for x in proofs) != list(range(len(target)))
+@@ -234,15 +268,3 @@ class Sharing(Coordination):
+             )
+             raise ValueError("missing or inconsistent first step")
+         self.record("resumed", proofs=proofs)
+-        ack = dict(
+-            request=req.request_id,
+-            mode="replace",
+-            failed=plan["original"].index(self.source),
+-            rank_to_host={str(i): h for i, h in enumerate(target)},
+-        )
+-        self.record("verified", reply=self.port.acknowledge(ack))
+-        self.record(
+-            "release",
+-            node=self.source,
+-            kept=self.port.release(req, self.source, target),
+-        )
+diff --git a/adapters/standby.py b/adapters/standby.py
+index e02d454..7d94865 100644
+--- a/adapters/standby.py
++++ b/adapters/standby.py
+@@ -1,27 +1,49 @@
+ """CM lifecycle around the existing planner and FTCCL single-DP actuator."""
+ 
+ from dataclasses import asdict
++import secrets
+ from ccld_sop.capacity import Request
+-from ccld_sop.policy import Action
++from ccld_sop.policy import Action, Plan
++from .checkpoints import distinct
+ from .sharing import Sharing
+ 
+ 
+ class Owner:
+     """Serialize a one-generation local acquisition and voluntary handoff."""
+ 
+-    def __init__(self, port, pool, report, allow, record):
++    def __init__(
++        self, port, pool, report, allow, record, *, allow_hard=False, previous=None
++    ):
+         from cluster_manager.runtime.recovery_policy import capacity_risk
+ 
+         if report["attempt"] != port.scope[1] or report["size"] != len(pool.active):
+             raise ValueError("stale registration")
+         self.port, self.pool, self.record = port, pool, record
+         self.allow = allow
++        self.allow_hard = allow_hard
+         self.frozen = False
+         self.released_to = None
+-        minimum = capacity_risk(report)["minimum"]
+-        self.info = port.register(pool.active, minimum, allow)
++        # A fixed layout cannot shrink by redistributing DP microbatches.
++        # The report uses the distinct active hosts for this executor.
++        if report.get("engine") == "fixed_layout":
++            if report.get("epoch") != port.scope[2] or not pool.active:
++                raise ValueError("stale layout")
++            minimum = 1
++        else:
++            minimum = capacity_risk(report)["minimum"]
++        self.info = port.register(
++            pool.active,
++            minimum,
++            allow,
++            **({"previous": previous} if previous is not None else {}),
++        )
+         self.record("register", **self.info)
+ 
++    def protection(self):
++        cover = self.port.protection()
++        self.record("protection", intended=self.released_to, **cover)
++        return cover
++
+     def poll(self, interrupted):
+         if not self.allow or interrupted():
+             return
+@@ -45,8 +67,18 @@ class Owner:
+             if interrupted() or n not in self.pool.backup_nodes():
+                 return
+             self.frozen = True
+-            self.record("consent", version=self.port.version, node=n, peer=peer)
+-            result = self.port.give(peer)
++            self.record(
++                "consent",
++                version=self.port.version,
++                node=n,
++                peer=peer,
++                allow_hard=self.allow_hard,
++            )
++            result = (
++                self.port.give(peer, allow_hard=True)
++                if self.allow_hard
++                else self.port.give(peer)
++            )
+             if result is None:
+                 self.frozen = False
+                 self.record("retained", peer=peer)
+@@ -80,27 +112,50 @@ class StandbyCoordination(Sharing):
+         if (
+             not self.owner
+             or self.need
++            or self.hold
++            or self.move
+             or plan.action != Action.REPLACE
+-            or plan.scope != "pilot_dp_group"
++            or plan.reason != "original_capacity_lost"
+         ):
+             return super().evaluate(facts, plan, benefit)
+         p = self.planner
+         dp = p.dp
+-        if facts.replay_from is None or dp.phase != "WAITING_CAPACITY":
++        if plan.scope == "whole_job":
++            if not self.checkpoints:
++                return Plan(Action.WAIT, "missing_checkpoint_executor")
++            self.checkpoints.layout.check_target(plan.target)
++            kept = tuple(h for h in distinct(facts.hosts) if h in plan.target)
++            added = set(plan.target) - set(kept)
++            if (
++                len(added) != 1
++                or self.owner.port.spare not in added
++                or p.resources.owned != set(plan.target)
++            ):
++                return Plan(Action.WAIT, "reconcile_allocation")
++            node = self.owner.port.spare
++            token, step = secrets.token_hex(8), facts.checkpoint
++        elif (
++            plan.scope == "pilot_dp_group"
++            and facts.replay_from is not None
++            and dp.phase == "WAITING_CAPACITY"
++        ):
++            r = dp.request
++            node = plan.target[r["failed"]]
++            token, step = r["request"], facts.replay_from
++            kept = tuple(facts.hosts[i] for i in r["preserve"])
++        else:
+             return
+-        r = dp.request
+-        node = plan.target[r["failed"]]
+         if node not in p.resources.spares or node not in p.resources.ready:
+             raise ValueError("planner did not validate the spare")
+         req = Request(
+             self.job_id,
+             **p.inbox.binding,
+-            request_id=r["request"],
+-            update=facts.replay_from,
++            request_id=token,
++            update=step,
+             minimum=0,
+             target=1,
+-            retained=tuple(facts.hosts[i] for i in r["preserve"])
++            retained=kept,
+         )
+-        self.delivery = self.owner.take(req, node)
+         self.need = req
++        self.delivery = self.owner.take(req, node)
+         self.record("local", request=asdict(req), receipt=self.delivery)
+diff --git a/ccld_sop/capacity.py b/ccld_sop/capacity.py
+index 056350b..2b8aca5 100644
+--- a/ccld_sop/capacity.py
++++ b/ccld_sop/capacity.py
+@@ -58,8 +58,11 @@ class Quote:
+ 
+ 
+ class CapacityPort(Protocol):
++    def refer(self, name: str, owned: frozenset[str], ticket: str) -> str: ...
++    def disposition(self, name: str, ticket: str) -> str: ...
+     def quote(self, request: Request) -> Quote: ...
+     def submit(self, request: Request, budget_ms: int) -> None: ...
++    def withdraw_need(self, request: Request, receipt: dict | None) -> None: ...
+     def readback(self) -> dict | None: ...
+     def reconcile(self, request: Request, allocation) -> dict: ...
+     def acknowledge(self, plan: dict) -> str: ...
+diff --git a/ccld_sop/policy.py b/ccld_sop/policy.py
+index 13163e3..7bc1610 100644
+--- a/ccld_sop/policy.py
++++ b/ccld_sop/policy.py
+@@ -19,6 +19,10 @@ class Resources:
+     unavailable: frozenset[str] = frozenset()
+     # Only authorized, compatible, unloaned spares, in the allocator's order.
+     spares: tuple[str, ...] = ()
++    # A change of ownership can have the same local cost as a failed check.
++    # Only the latter is evidence for a site inspection.
++    owned: frozenset[str] | None = None
++    check_failed: frozenset[str] = frozenset()
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/adapters/checkpoints.py b/adapters/checkpoints.py
+new file mode 100644
+index 0000000..8e940c0
+--- /dev/null
++++ b/adapters/checkpoints.py
+@@ -0,0 +1,148 @@
++"""Fixed-layout checkpoint restart. The scheduler owns hosts, the CM owns ranks."""
++
++from dataclasses import dataclass
++import json
++import os
++
++
++def distinct(hosts):
++    return tuple(dict.fromkeys(hosts))
++
++
++def claim(root, key, approval):
++    """Exclusive until a supervisor reconciles an interrupted operation."""
++    if (root / "hold.json").exists():
++        raise ValueError("handover on hold")
++    try:
++        with (root / f"handover-{key}.json").open("x") as f:
++            json.dump(approval, f)
++            f.flush()
++            os.fsync(f.fileno())
++    except FileExistsError as exc:
++        raise ValueError("handover already claimed") from exc
++
++
++@dataclass(frozen=True)
++class Layout:
++    hosts: tuple
++    devices: tuple
++    instances: tuple
++    groups: frozenset
++
++    @classmethod
++    def read(cls, view):
++        rows = [view.instances.get(i) for i in range(view.world)]
++        if not rows or not all(rows):
++            raise ValueError("missing worker registration")
++        hosts = tuple(x["host"] for x in rows)
++        ids = tuple(x["instance"] for x in rows)
++        devices = tuple(str(x.get("device")) for x in rows)
++        groups = frozenset((a, tuple(g)) for a, g in view.groups)
++        if (
++            not all(hosts)
++            or not all(ids)
++            or len(set(ids)) != len(rows)
++            or not all(d.isdecimal() and d == str(int(d)) for d in devices)
++            or len(set(zip(hosts, devices))) != len(rows)
++        ):
++            raise ValueError("invalid host or device layout")
++        # Only declared, replicated DP shards. Full TP and PP membership
++        # must be preserved but tensor contents can differ across shards.
++        dp = [r for a, g in groups if a == "DP" for r in g]
++        if sorted(dp) != list(range(view.world)):
++            raise ValueError("missing or overlapping DP groups")
++        return cls(hosts, devices, ids, groups)
++
++    def check_target(self, target):
++        # A host may move, but may not split, merge, or reorder local devices.
++        if len(target) != len(self.hosts) or not all(target):
++            raise ValueError("missing rank")
++        host_map = dict(zip(self.hosts, target))
++        if len(set(host_map.values())) != len(host_map) or tuple(
++            host_map[h] for h in self.hosts
++        ) != tuple(target):
++            raise ValueError("not a whole-host substitution")
++
++
++class CheckpointRestart:
++    """Site callbacks must stop all old writers and return fresh supervised evidence.
++
++    retire(activation) returns the joined/fenced instance IDs, including prior
++    exits. launch(activation) returns (request_id, new DecisionInbox, optional
++    rank->digest map). Neither callback may allocate or release nodes.
++    """
++
++    def __init__(self, planner, retire, launch):
++        self.planner = planner
++        self.layout = Layout.read(planner.view)
++        if not planner.view.steps or not callable(retire) or not callable(launch):
++            raise ValueError("missing restart evidence or executor")
++        slots = getattr(planner.capacity.port, "devices_per_host", None)
++        if type(slots) is int and any(int(d) >= slots for d in self.layout.devices):
++            raise ValueError("device outside host allocation")
++        self.retire, self.launch = retire, launch
++
++    def run(self, activation):
++        p, old = self.planner, self.layout
++        hosts = tuple(activation["hosts"])
++        old.check_target(hosts)
++        step = activation["checkpoint"]
++        if (
++            Layout.read(p.view) != old
++            or p.view.candidate() != step
++            or activation["attempt"] != p.view.attempt
++            or activation["epoch"] != p.view.epoch + 1
++        ):
++            raise ValueError("obsolete restart basis")
++        action = dict(
++            activation,
++            hosts=list(hosts),
++            devices=list(old.devices),
++            checkpoint_dir=str(p.view.checkpoint),
++        )
++        # An absent old worker still needs a positive fencing or exit witness.
++        stopped = tuple(self.retire(dict(action, hosts=list(hosts))))
++        if sorted(stopped) != sorted(old.instances):
++            raise ValueError("unfenced old group")
++        token, inbox, digests = self.launch(action)
++        view = inbox.view
++        layout = Layout.read(view)
++        steps = view.steps
++        if (
++            token != activation["request"]
++            or inbox.job != p.manager.job_name
++            or inbox.root == p.root
++            or view.attempt != p.view.attempt
++            or view.epoch != activation["epoch"]
++            or view.checkpoint != p.view.checkpoint
++            or layout.hosts != hosts
++            or layout.devices != old.devices
++            or layout.groups != old.groups
++            or set(old.instances) & set(layout.instances)
++            or view.exits
++            or view.unavailable
++            or not steps
++            or steps.issue
++            or steps.expected_load != step
++            or view.loaded != step
++            or steps.first_after_load is None
++            or steps.first_after_load <= step
++        ):
++            raise ValueError("unverified restart")
++        if digests is not None:
++            if set(digests) != set(range(view.world)):
++                raise ValueError("incomplete shard proofs")
++            for axis, members in old.groups:
++                if axis == "DP":
++                    values = {digests[i] for i in members}
++                    if len(values) != 1 or not all(values):
++                        raise ValueError("inconsistent replica shard")
++        return dict(
++            request=token,
++            epoch=view.epoch,
++            loaded=step,
++            first=steps.first_after_load,
++            instances=layout.instances,
++            hosts=hosts,
++            digests_checked=digests is not None,
++        )
+diff --git a/adapters/metastack/health.py b/adapters/metastack/health.py
+new file mode 100644
+index 0000000..7c72ea9
+--- /dev/null
++++ b/adapters/metastack/health.py
+@@ -0,0 +1,88 @@
++"""Two sides of a referral in the private controller. No Slurm state writes by CM."""
++
++import re
++from adapters.resources import inspect_hosts
++
++
++def _node(site, name):
++    if not re.fullmatch(r"v[0-9]{4}", name):
++        raise ValueError("outside the private partition")
++    node = site.fields(site.run("scontrol", "-d", "-o", "show", "node", name))
++    if node["NodeName"] != name:
++        raise ValueError("foreign node record")
++    return node
++
++
++def _read(node, ticket):
++    words = node.get("Comment", "").split("/")
++    if len(words) != 4 or words[0] != "SOP2" or words[3] != ticket:
++        return None
++    if not words[2].isdecimal() or words[1] not in (
++        "CHECKING",
++        "NORMAL",
++        "QUARANTINED",
++    ):
++        raise ValueError("malformed inspection record")
++    return words[1], int(words[2])
++
++
++def refer(channel, name, owned, ticket):
++    """Owner may request review, never set its outcome. No job reply is consumed."""
++    site = channel.s
++    state = channel.verify(sorted(owned))
++    node = _node(site, name)
++    if name not in owned or not re.fullmatch("[0-9a-f]{16}", ticket):
++        raise ValueError("unscoped review")
++    if _read(node, ticket) is None:
++        if node.get("Comment", "").startswith(("SOP2/VERIFIED/", "SOP2/IN_USE/")):
++            # Managed capacity already has a mandatory return inspection.
++            return "inspect_on_return"
++        site.run(
++            "scontrol",
++            "update",
++            "JobId=" + channel.job,
++            f"Comment=SOP3:REVIEW:{ticket}:{name}:" + state["NodeList"],
++        )
++        node = _node(site, name)
++    result = _read(node, ticket)
++    if not result:
++        raise ValueError("unconfirmed site review")
++    return result[0]
++
++
++def inspect_referral(site, detector, name):
++    """Site worker. Reuse the site's NHC only after release, outside scheduler locks.
++
++    The worker may run after the job has ended. Obtain both nonce and inspection
++    round from the live node record, never from a job-provided file.
++    """
++    node = _node(site, name)
++    token = node.get("Comment", "").split("/")[-1]
++    if not re.fullmatch("[0-9a-f]{16}", token):
++        return None
++    before = _read(node, token)
++    if not before or before[0] != "CHECKING":
++        return None
++    if node["State"] != "IDLE" or node.get("GresUsed", "").split("(")[0] != "gpu:0":
++        return "busy"
++    evidence = inspect_hosts(detector, [name])
++    if evidence is None:
++        return "unknown"
++    outcome = "PASS" if name in evidence[0] else "FAIL"
++    # The controller checks native eligibility and the original round again.
++    site.run(
++        "scontrol",
++        "update",
++        "NodeName=" + name,
++        f"Comment=SOP2:RESULT:{before[1]}:{outcome}",
++    )
++    final = _read(_node(site, name), token)
++    if final != ("NORMAL" if outcome == "PASS" else "QUARANTINED", 0):
++        raise ValueError("inspection result not confirmed")
++    return final[0]
++
++
++def disposition(site, name, ticket):
++    """A read-only lookup. Another ticket is never evidence for this one."""
++    result = _read(_node(site, name), ticket)
++    return result[0] if result else "unknown"
