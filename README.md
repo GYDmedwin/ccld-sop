@@ -1,12 +1,12 @@
 # CCL-D SOP
 
-面向分布式训练的跨层稳定性运维原型。运行时收集异常证据，单任务层判断训练能否继续或从哪里重启，集群层协调共享节点、复检和人工介入。
+CCL-D SOP is a prototype for coordinating reliability operations across three layers of distributed training. The **runtime** gathers evidence about an incident. The **job** decides whether training can continue and where it can safely restart. The **cluster** manages shared nodes, coordinates health checks, and handles requests for operator assistance.
 
-例如，训练进程退出后，如果原节点复检通过，任务可以从可用检查点在原节点重启。若节点已不可用，任务需要等待集群授权替代节点。**进程退出、节点不可用和训练复工是三个需要分别确认的事实。**
+A training process can exit while its host remains healthy. If the original nodes pass a health check, the job can restart on them from a usable checkpoint. If a node is unavailable, the job must obtain a replacement from the cluster. **Process exit, node availability, and resumed training each require separate evidence.**
 
-## 快速开始
+## Quick start
 
-在仓库根目录使用 Python 3.12。下面的决策测试只依赖标准库，无需 GPU、调度器或外部数据。
+Use Python 3.12. The core decision tests use only the standard library and run without GPUs, a scheduler, or external data.
 
 ```bash
 git clone https://github.com/GYDmedwin/ccld-sop.git
@@ -14,7 +14,9 @@ cd ccld-sop
 python3.12 -S -B -m unittest tests.test_policy tests.test_benefit
 ```
 
-下面用同一个中断事件演示资源状态如何改变决策。第 25 步已有共同进度记录，最后一个可用检查点保存在第 24 步。
+## How node availability changes a decision
+
+Suppose training stops after all ranks have confirmed step 25. The latest usable checkpoint is at step 24. Run this example from the repository root to see how the same interruption leads to three different plans.
 
 ```python
 from ccld_sop.policy import Evidence, Resources, decide
@@ -38,27 +40,33 @@ for resources in (
     print(plan.action.value, plan.from_step, plan.target)
 ```
 
+Expected output
+
 ```text
 WAIT None ()
 RESTART_SAME 24 ('node-a', 'node-b')
 REPLACE 24 ('node-a', 'node-c')
 ```
 
-第一行表示仍需复检。最后一行假设集群已经授权使用 `node-c`。`decide()` 只返回计划，不会实际重启进程或分配机器。
+- **`WAIT`** — The job still needs health checks for the original nodes.
+- **`RESTART_SAME`** — Both nodes passed their checks. The job can restart from step 24 on the original nodes.
+- **`REPLACE`** — `node-b` is unavailable. The cluster has authorized `node-c` as a spare, so the job can restart on `node-a` and `node-c`.
 
-## 从一次异常读懂代码
+`decide()` returns a plan. It never launches processes or allocates nodes.
 
-| 环节 | 输入与处理 | 源码入口 |
+## How the layers coordinate
+
+| Layer | Responsibility | Code |
 | --- | --- | --- |
-| 运行时上报 | 按事件标识和版本传递症状、关联 rank、通信域、训练步及可选的硬件佐证。允许根因未知。 | [事件结构](ccld_sop/runtime.py) · [采集与合并](adapters/runtime_events.py) · [硬件观测](adapters/hardware.py) |
-| 任务判断与执行 | 结合共同进度、可用检查点和节点复检结果选择动作。训练仍可继续时，可随进度变化重新评估换机收益。 | [可行性](ccld_sop/policy.py) · [收益评估](ccld_sop/benefit.py) · [协调与确认](adapters/coordination.py) |
-| 集群协调 | 区分处置通知、人工协助和资源申请。以作业、执行尝试和成员版本约束授权，跟踪资源归还与复检。 | [处置与协助消息](ccld_sop/impact.py) · [资源接口](ccld_sop/capacity.py) · [控制器扩展](adapters/metastack/controller/) |
+| Runtime | Report the symptom, associated ranks, communication group, training step, and any relevant hardware observations. An event ID and version link updates even when the root cause is unknown. | [Event schema](ccld_sop/runtime.py) · [Event collection](adapters/runtime_events.py) · [Hardware probes](adapters/hardware.py) |
+| Job | Choose an action using progress confirmed across ranks, usable checkpoints, and node health checks. If training continues at reduced throughput, reassess the benefit of replacing a node as the job progresses. | [Decision policy](ccld_sop/policy.py) · [Benefit estimates](ccld_sop/benefit.py) · [Execution and confirmation](adapters/coordination.py) |
+| Cluster | Distinguish action reports, requests for operator assistance, and resource requests. Scope grants to a job, execution attempt, and membership epoch. Track returned nodes and their health checks. | [Action and assistance messages](ccld_sop/impact.py) · [Resource interface](ccld_sop/capacity.py) · [Controller extension](adapters/metastack/controller/) |
 
-单任务层可以自行执行已获授权范围内的操作，并将实际动作和后续训练进度分别上报。需要额外节点时，任务先获取授权。集群批准资源只说明节点可用，复工仍需训练侧的进度证据。
+The job can act within its existing allocation and report the action separately from subsequent training progress. It must obtain a grant before using an additional node. A grant confirms permission to use the node. Only fresh progress from the training ranks confirms that training has resumed.
 
-## 离线验证
+## Offline tests
 
-在 Python 3.12 环境安装 pytest，并确保 `cc` 支持 C11。下面的测试使用[本地模拟接口](tests/queue_fixture.c)编译控制器扩展，覆盖队列优先级、备机保护、收益估算和重试等路径，不连接真实集群。
+The following tests cover queue priorities, spare capacity protection, benefit estimates, and retries. The controller tests compile the extension against a [local test fixture](tests/queue_fixture.c). You need a C11 compiler available as `cc`. The tests run without a live cluster.
 
 ```bash
 python3.12 -m venv .venv
@@ -71,13 +79,24 @@ python -B -m pytest -q -p no:cacheprovider \
   tests/test_priority_accounting.py tests/test_stream_accounting.py
 ```
 
-## 接入外部环境
+## Integration requirements
 
-代码仓库不包含上游完整源码、训练数据、运行日志或回放档案。完整测试集需要额外输入，初次使用可先运行上面的两组离线测试。
+The two test suites above run independently of the upstream source trees, training data, logs, and replay archives. The repository omits those inputs, so running the full test suite requires additional setup.
 
-- **任务管理器**　将匹配版本的源码放在相邻目录 `../outputs/CCLD-Runtime/hcu-training-reliability/cluster_manager/`，执行 `python3.12 -B tools/prepare_cm.py`。工具按[源码校验值](adapters/cm-source.json)验证输入，在 `.build/cluster_manager/` 构建并校验补丁副本。
-- **集群控制器**　上游版本见[版本与文件摘要](adapters/metastack/source.json)。运行 `python3.12 -B tools/prepare_metastack.py --source /path/to/metastack` 只检查补丁适用性。加上 `--out /path/to/new-tree` 可在新目录生成打过补丁的源码。
-- **集成回放**　[工具](tools/)和[场景脚本](experiments/)按需读取相邻 `../outputs/` 下的运行时组件与记录。部分检查还需本地 `results/` 中的对照数据。缺少这些输入时，单独运行对应的回放测试会失败。
-- **真机运行**　启动脚本和控制器保留了受控测试环境的限制。使用前应核对站点路径、设备、授权范围及资源占用。离线测试无需运行任何 `reuse.sh` 脚本。
+### Job manager
 
-第三方代码及补丁的许可说明见 [licenses](licenses/) 和 [通信适配代码声明](experiments/one_side/LICENSE.txt)。
+Place the matching source tree at `../outputs/CCLD-Runtime/hcu-training-reliability/cluster_manager/` relative to the repository root. Run `python3.12 -B tools/prepare_cm.py`. The tool checks the input against the [pinned checksums](adapters/cm-source.json), applies the patch to a copy, and verifies the result in `.build/cluster_manager/`.
+
+### Cluster controller
+
+Check the [pinned upstream revision and file checksums](adapters/metastack/source.json). Run `python3.12 -B tools/prepare_metastack.py --source /path/to/metastack` to verify that the patch applies without modifying the source tree. Add `--out /path/to/new-tree` to create a patched copy in a new directory.
+
+### Replay and live deployments
+
+The [replay tools](tools/) and [scenario scripts](experiments/) read runtime components and recorded events from `../outputs/`. Some checks also use reference data in `results/`. Replay tests that depend on missing inputs will fail.
+
+The launch scripts and controller retain safeguards specific to the original test environment. Before running on a live cluster, verify site paths, device assignments, allocation permissions, and current resource use. Neither offline test suite requires a `reuse.sh` script.
+
+## Third-party notices
+
+See the [third-party licenses](licenses/) and the [communication adapter notice](experiments/one_side/LICENSE.txt) for the terms covering third-party code and patches.
