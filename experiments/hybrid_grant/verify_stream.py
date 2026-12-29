@@ -388,7 +388,15 @@ def _quotes(root, cap, rpc, report, local):
     (binding,) = [x for x in rpc if x["op"] == "bind"]
     assert binding["result"] == [initial["job"], report["attempt"], 0]
     for x in rpc:
-        if x["op"] in ("quote", "move", "status", "release", "cancel", "reconcile"):
+        if x["op"] in (
+            "quote",
+            "move",
+            "status",
+            "release",
+            "cancel",
+            "reconcile",
+            "lookup_delivery",
+        ):
             req = x["args"][0]
             assert (req["job_id"], req["attempt"], req["epoch"]) == (
                 initial["job"],
@@ -547,15 +555,30 @@ def _requests(root, chain, cap, rpc, report, prices, local):
             assert any(
                 x["result"] == "OFFER" and x["end"] < read["start"] for x in statuses
             )
-            public = dict(receipt, new_host=spare, allocation=original + [spare])
-            (received,) = [
-                e for e in chain if e["event"] == "delivered" and e["receipt"] == public
-            ]
             (delivered,) = [
                 e
                 for e in cap
-                if e["event"] == "move_delivery" and e["receipt"] == public
+                if e["event"] == "move_delivery" and e["receipt"]["request"] == key
             ]
+            source = "delivered"
+            proof = receipt
+            if delivered.get("checked"):
+                source = "delivery_checked"
+                (lookup,) = [
+                    x for x in match("lookup_delivery")
+                    if x["result"] and read["end"] < x["start"] < x["end"] < delivered["mono"]
+                ]
+                proof = lookup["result"]
+                # A read-only lookup has no donor transaction of its own.
+                fields = ("status", "request", "new_host", "allocation")
+                assert all(proof[k] == receipt[k] for k in fields)
+            public = dict(proof, new_host=spare, allocation=original + [spare])
+            assert delivered["receipt"] == public
+            (received,) = [
+                e for e in chain if e["event"] == source and e["receipt"] == public
+            ]
+            if delivered.get("checked"):
+                assert lookup["end"] < received["mono"]
             assert read["end"] < received["mono"] < delivered["mono"]
             item["while_pending"] = _interval(local, submitted, read["start"])
             item["in_delivery"] = _interval(local, read["end"], received["mono"])
@@ -625,7 +648,7 @@ def _requests(root, chain, cap, rpc, report, prices, local):
             if e["event"] == "checkpoint" and submitted < e["mono"] < terminal
         ]
     assert returns == len([x for x in rpc if x["op"] == "release"])
-    assert returns == len([e for e in chain if e["event"] == "delivered"])
+    assert returns == len([e for e in cap if e["event"] == "move_delivery"])
     assert set(by_id) == {
         e["request"] for e in cap if e["event"] in ("cancel", "approved")
     }

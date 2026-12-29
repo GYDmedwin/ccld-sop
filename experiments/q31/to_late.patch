@@ -1,0 +1,92 @@
+diff --git a/adapters/metastack/shared.py b/adapters/metastack/shared.py
+index cde3f78..f334b65 100644
+--- a/adapters/metastack/shared.py
++++ b/adapters/metastack/shared.py
+@@ -4,6 +4,9 @@ from . import MetaStack
+ 
+ 
+ class Shared(MetaStack):
++    async_readback = True
++    supports_delivery_lookup = True
++
+     def move(self, req, source, work, budget_ms):
+         if (
+             req.minimum
+@@ -41,6 +44,7 @@ class Shared(MetaStack):
+         self._post("MOVE2" if typical else "MOVE", req, state, data)
+         self.channel.kept = list(req.retained)
+         self.channel.sent = req.request_id
++        self._optional = req
+ 
+     def status(self, req):
+         return self._reply(req)[0]
+@@ -55,42 +59,36 @@ class Shared(MetaStack):
+             raise ValueError("not an outstanding request")
+         return words
+ 
+-    def readback(self):
+-        # Preserve the native device-checked receipt if the return message
+-        # stalls. A lookup must never run the donor admission path again.
+-        self._receipt = super().readback()
+-        return self._receipt
+-
+     def lookup_delivery(self, req):
+-        receipt = getattr(self, "_receipt", None)
++        """Reconstruct a live optional delivery without entering donor admission."""
+         if (
+             req.minimum
+-            or self.channel.sent != req.request_id
++            or req != getattr(self, "_optional", None)
+             or (req.job_id, req.attempt, req.epoch) != self.scope
+         ):
+             raise ValueError("foreign delivery lookup")
+-        if not receipt or receipt.get("request") != req.request_id:
+-            return None
+-        host = receipt.get("new_host")
+-        if (
+-            receipt["status"] != "DELIVERED"
+-            or not host
+-            or host in req.retained
+-            or sorted(receipt["allocation"]) != sorted((*req.retained, host))
+-        ):
++        stage, _, host = self._reply(req, ("QUEUED", "OFFER", "NO_CAPACITY", "DELIVERED"))
++        if stage != "DELIVERED":
+             return None
+-        self.reconcile(req, receipt["allocation"])
++        if not host or host in req.retained:
++            raise ValueError("invalid replacement")
++        allocation = sorted((*req.retained, host))
++        self.reconcile(req, allocation)
+         s = self.channel.s
+-        node = s.fields(s.run("scontrol", "-d", "-o", "show", "node", host))
++        rows = s.run("scontrol", "-d", "-o", "show", "node", ",".join(allocation))
++        nodes = [s.fields(line) for line in rows.splitlines()]
+         if (
+-            node.get("NodeName") != host
+-            or node.get("State") != "ALLOCATED"
+-            or node.get("GresUsed", "").split("(")[0] != f"gpu:{self.devices_per_host}"
+-            or node.get("Comment") != "SOP2/IN_USE/" + req.job_id
++            sorted(n["NodeName"] for n in nodes) != allocation
++            or any(
++                n.get("State") != "ALLOCATED"
++                or n.get("GresUsed", "").split("(")[0] != f"gpu:{self.devices_per_host}"
++                or (n["NodeName"] == host and n.get("Comment") != "SOP2/IN_USE/" + req.job_id)
++                for n in nodes
++            )
+             or self._reply(req, ("DELIVERED",))[2] != host
+         ):
+             raise ValueError("delivery no longer confirmed")
+-        return receipt
++        return dict(status=stage, request=req.request_id, new_host=host, allocation=allocation)
+ 
+     def cancel(self, req):
+         if self.channel.sent != req.request_id or req.minimum:
+@@ -106,7 +104,7 @@ class Shared(MetaStack):
+             raise RuntimeError("cancellation not confirmed")
+         why = self.channel.decline_reason(reply)
+         self.channel.sent = None
+-        self._receipt = None
++        self._optional = None
+         return why
+ 
+     def release(self, req, host, keep):

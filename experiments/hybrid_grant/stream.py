@@ -51,6 +51,13 @@ def begin(m, announce, trace):
     p = m.ctx.sop_planner
     observer = Checkpoints()
     p.inbox._transport_health = observer
+    from adapters.reroute import listen
+    with listen(p) as wait:
+        return _await_observation(m, announce, trace, observer, wait)
+
+
+def _await_observation(m, announce, trace, observer, wait):
+    p = m.ctx.sop_planner
     deadline = time.monotonic() + 175
     while time.monotonic() < deadline:
         observer.publish(m, announce, trace)
@@ -72,7 +79,7 @@ def begin(m, announce, trace):
                 ),
             )
             return h
-        time.sleep(0.06)
+        wait(0.06)
     raise TimeoutError("no complete training evidence")
 
 

@@ -29,14 +29,14 @@ def positive():
 
 
 @pytest.fixture
-def session(tmp_path):
+def session(tmp_path, request):
     p = SimpleNamespace(
         inbox=SimpleNamespace(binding={"epoch": 0, "attempt": "run"}),
         updated=74,
         root=tmp_path,
         manager=SimpleNamespace(job_name="A"),
     )
-    port = Mock()
+    port = Mock(supports_delivery_lookup=getattr(request, "param", False))
     session = Sharing(
         p, port, "1", profile={"bottleneck_host": "v0002"}, budget_ms=30000
     )
@@ -148,6 +148,63 @@ def in_flight(session):
         yield req, receive
     finally:
         reply.cancel()
+
+
+@pytest.mark.parametrize("session", [True], indirect=True)
+@pytest.mark.parametrize(
+    "reply", [None, TimeoutError("late"), RuntimeError("site down")]
+)
+def test_missing_lookup_keeps_original_request_live(session, in_flight, reply):
+    req, receive = in_flight
+    session.port.lookup_delivery.side_effect = [reply]
+    change = dict(positive(), verdict="no_typical_gain")
+    session.evaluate(healthy, keep, change)
+    assert not wait([session.lookup], timeout=2).not_done
+    session.poll()
+    session.evaluate(healthy, keep, change)
+    session.port.lookup_delivery.assert_called_once_with(req)
+    assert session.receiving and not session.grant
+    assert not session.port.cancel.called and not session.port.release.called
+    receive()
+    assert session.grant["request"] == req.request_id
+    session.port.readback.assert_called_once_with()
+
+
+@pytest.mark.parametrize("session", [True], indirect=True)
+@pytest.mark.parametrize("fault", ["OFFER", "NO_CAPACITY", "foreign", "membership"])
+def test_unverified_lookup_never_changes_assignment(session, in_flight, fault):
+    req, receive = in_flight
+    session.port.lookup_delivery.return_value = dict(
+        status=fault if fault in ("OFFER", "NO_CAPACITY") else "DELIVERED",
+        request="foreign" if fault == "foreign" else req.request_id,
+        new_host="v0006",
+        allocation=(
+            ["v0001", "v0006"] if fault == "membership" else [*healthy.hosts, "v0006"]
+        ),
+    )
+    session.evaluate(healthy, keep, dict(positive(), from_step=74))
+    session.lookup.result(timeout=2)
+    with pytest.raises(ValueError):
+        session.poll()
+    assert session.receiving and not session.grant and not session.approval
+    assert not session.port.cancel.called and not session.port.release.called
+    receive()
+
+
+@pytest.mark.parametrize("session", [True], indirect=True)
+def test_original_wins_while_lookup_is_in_flight(session, in_flight):
+    req, receive = in_flight
+    stalled = Future()
+    session.port.lookup_delivery.side_effect = lambda r: stalled.result(timeout=3)
+    session.evaluate(healthy, keep, dict(positive(), from_step=74))
+    probe = session.lookup
+    receive()
+    assert session.grant["request"] == req.request_id
+    stalled.set_result(dict(session.grant))
+    assert not wait([probe], timeout=2).not_done or probe.cancelled()
+    session.poll()
+    assert session.lookup is None and session.receiving is None
+    assert session.log.read_text().count("move_delivery") == 1
 
 
 def test_async_delivery_rechecks_current_checkpoint(session, in_flight):

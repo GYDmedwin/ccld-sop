@@ -8,11 +8,41 @@ class BoundaryHealth(RailHealth):
     def __init__(self):
         super().__init__()
         self.boundaries = {}
+        self.expected = None
+        self.grants = {}
+        self.confirmed = None
+
+    def expect_reroute(self, pairs, after, request):
+        self.expected = ({tuple(pair) for pair in pairs}, after, request)
+        self.grants[request] = self.expected
+
+    @classmethod
+    def from_command(cls, planner):
+        """A new observer at the checkpoint must verify the original job command."""
+        from adapters.route_worker import validate
+
+        from adapters.reroute import commands
+
+        observer = cls()
+        with (planner.root / "reroute.jsonl").open() as stream:
+            for command in commands(stream, planner.inbox):
+                if command["action"] == "WAIT":
+                    continue
+                report = command["report"]
+                if not validate(command, report):
+                    raise ValueError("unbound communication command")
+                observer.expect_reroute(
+                    command["pairs"], report["after"], command["request"]
+                )
+        if not observer.expected:
+            raise ValueError("unbound communication command")
+        return observer
 
     def add(self, kind, row):
         if kind == "transport":
             if row["event"] == "boundary_switch":
-                self.boundaries[row["id"], row["rank"]] = row
+                if self.boundaries.setdefault((row["id"], row["rank"]), row) != row:
+                    self.invalid = True
             # The stationary side uses its original HCA on every path.
             if len(set(row["lids"])) == 1:
                 if not (
@@ -27,7 +57,7 @@ class BoundaryHealth(RailHealth):
 
     def repairs(self, view, pairs):
         if not self.boundaries:
-            return [] if not self.frames else None
+            return None if self.expected or self.frames else []
         out = []
         for cid in {cid for cid, r in self.boundaries}:
             sides = [v for (c, r), v in self.boundaries.items() if c == cid]
@@ -90,17 +120,48 @@ class BoundaryHealth(RailHealth):
                     method="drained_boundary",
                 )
             )
-        if len(out) != 4 or len({(x["src"], x["dst"]) for x in out}) != 4:
+        directions = {(x["src"], x["dst"]) for x in out}
+        if len(out) != len(directions):
             return None
+        if self.expected:
+            targets = set().union(*(g[0] for g in self.grants.values()))
+            actual = {(x["src"], x["dst"]) for x in out if x["src"] == x["fault_rank"]}
+            if (
+                directions != targets | {(b, a) for a, b in targets}
+                or actual != targets
+            ):
+                return None
+        elif len(out) != 4:
+            return None  # Historical baseline without a job command.
         return sorted(out, key=lambda x: x["src"])
 
     def assess(self, view):
         result = super().assess(view)
         result.pop("sending_ranks", None)
+        if self.expected and result.get("repairs"):
+            by_pair = {}
+            last = 0
+            for targets, after, request in self.grants.values():
+                if after <= last:
+                    return dict(transport="unconfirmed", performance="insufficient")
+                last = after
+                for pair in targets:
+                    key = tuple(sorted(pair))
+                    if key in by_pair:
+                        return dict(transport="unconfirmed", performance="insufficient")
+                    by_pair[key] = after + 1, request
+            for item in result["repairs"]:
+                step, request = by_pair[tuple(item["dp"])]
+                if item["step"] != step:
+                    return dict(transport="unconfirmed", performance="insufficient")
+                item["request"] = request
+            result["reroute_request"] = self.expected[2]
         for item in result.get("repairs", []):
             for r in [item["src"], item["dst"]]:
                 edge = item["connection"], r
                 now = self.cursor[edge]
                 if now["primary_bytes"] != self.boundaries[edge]["primary_bytes"]:
                     return dict(transport="unconfirmed", performance="insufficient")
+        if result.get("reroute_request"):
+            self.confirmed = result["reroute_request"]
         return result

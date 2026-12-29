@@ -223,7 +223,7 @@ diff --git a/adapters/performance.py b/adapters/performance.py
 index b82dbc9..b815093 100644
 --- a/adapters/performance.py
 +++ b/adapters/performance.py
-@@ -122,9 +122,11 @@
+@@ -122,9 +122,15 @@
          if not remaining:
              return keep("finished")
 
@@ -231,12 +231,16 @@ index b82dbc9..b815093 100644
 -        offer = json.loads(path.read_text()) if path.is_file() else {}
 +        dual = getattr(getattr(planner, "capacity", None), "dual", False) is True
 +        # Only a fresh delivery from the bidding session can authorize a move.
-+        offer = json.loads(path.read_text()) if not dual and path.is_file() else {}
++        offer = (
++            json.loads(path.read_text())
++            if not grow and not dual and path.is_file()
++            else {}
++        )
          binding = dict(
              planner.inbox.binding,
              job=planner.manager.job_name,
              update=facts.common_update,
-@@ -177,19 +179,26 @@
+@@ -177,19 +183,30 @@
              rates.before - rates.current
          )
          if forecast is None:
@@ -256,7 +260,12 @@ index b82dbc9..b815093 100644
 
          # Affected pairs alone cannot distinguish which endpoint to replace.
          source, target = offer.get("bottleneck_host"), offer.get("candidate")
-         endpoints = {facts.hosts[r] for pair in health["affected_dp"] for r in pair}
+-        endpoints = {facts.hosts[r] for pair in health["affected_dp"] for r in pair}
++        endpoints = (
++            {grow.source}
++            if grow
++            else {facts.hosts[r] for pair in health["affected_dp"] for r in pair}
++        )
          if source not in endpoints:
              return keep("unverified_bottleneck")
 +        if "quote_id" in report:

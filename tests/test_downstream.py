@@ -12,7 +12,7 @@ from tools.replay_benefit import ingest, r, start
 
 
 @pytest.mark.parametrize("name", ["single0b", "balance0b"])
-def test_runtime_reroute_needs_no_command(tmp_path, name):
+def test_archived_switch_receipt_does_not_trigger_a_second_command(tmp_path, name):
     source = r.OUTPUT / "CCLD-RDMA-Balance/evidence/last/result/node-0" / name
     job = start(source, tmp_path)
     p = job.ctx.sop_planner

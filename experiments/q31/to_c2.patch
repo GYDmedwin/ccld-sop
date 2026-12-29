@@ -1,0 +1,484 @@
+diff --git a/adapters/cm.py b/adapters/cm.py
+index 5f33091..b1b09ea 100644
+--- a/adapters/cm.py
++++ b/adapters/cm.py
+@@ -200,7 +200,15 @@ class Planner:
+                 entry.update(finding=finding, component=True)
+         elif not finding:
+             entry.pop("component", None)
+-        if not self.capacity or entry["status"] not in ("local_check_failed", "unknown"):
++        if finding:
++            targets = entry.setdefault("targets", [])
++            if not any((f["kind"], f["device"]) == (finding["kind"], finding["device"])
++                       for f in targets):
++                targets.append(finding)
++                entry.setdefault("finding", finding)
++                entry.setdefault("pending", []).append(finding)
++        if not self.capacity or (not entry.get("pending") and
++                                 entry["status"] not in ("local_check_failed", "unknown")):
+             return
+         try:
+             if owned is None:
+@@ -210,8 +218,13 @@ class Planner:
+                     entry["status"] = "unknown"
+                     return
+                 owned = frozenset(members)
+-            hint = (entry["finding"],) if "finding" in entry else ()
+-            entry["status"] = self.capacity.port.refer(host, owned, entry["ticket"], *hint)
++            pending = entry.get("pending")
++            if not pending:
++                entry["status"] = self.capacity.port.refer(host, owned, entry["ticket"])
++            while pending:
++                entry["status"] = self.capacity.port.refer(host, owned, entry["ticket"], pending[0])
++                pending.pop(0)
++            entry.pop("pending", None)
+         except (OSError, ValueError, RuntimeError, KeyError):
+             logger.exception("Unable to confirm site inspection request")
+             entry["status"] = "unknown"
+@@ -408,9 +421,9 @@ class Planner:
+         if session and now >= self.next_review:
+             self.next_review = now + float(INTERVAL_MONITOR)
+             for host, item in self.reviews.items():
+-                if item["status"] == "unknown" and item.get("component"):
++                if item.get("pending") or (item["status"] == "unknown" and item.get("component")):
+                     self._review(host, None, item["finding"])
+-                if item["status"] in ("CHECKING", "unknown", "QUARANTINED"):
++                if not item.get("pending") and item["status"] in ("CHECKING", "unknown", "QUARANTINED"):
+                     try:
+                         result = session.port.disposition(host, item["ticket"])
+                     except (OSError, RuntimeError, ValueError, KeyError):
+diff --git a/metastack/ccld_async.inc b/metastack/ccld_async.inc
+index 3768704..3949d33 100644
+--- a/metastack/ccld_async.inc
++++ b/metastack/ccld_async.inc
+@@ -30,8 +30,9 @@ static struct {
+     sop_health_t health[SOP_LIMIT];
+     unsigned count, budget, guard, fixed;
+     uint64_t inspection[SOP_LIMIT], last_inspection;
+-    /* An ordinary host under site review is never a new standby. */
+-    char referral[SOP_LIMIT][17], finding[SOP_LIMIT][112];
++    /* Preserve a referral independently of whether this was a pool node. */
++    char referral[SOP_LIMIT][17], finding[SOP_LIMIT][2048];
++    bool return_to_pool[SOP_LIMIT];
+     uint32_t reviewer[SOP_LIMIT];
+     uint64_t window_ms;
+     unsigned ids[SOP_LIMIT],rigid[SOP_LIMIT],registered;
+@@ -102,9 +103,9 @@ static void _sop_set(node_record_t *n,sop_health_t next,uint32_t jid,const char
+     n->comment=xstrdup_printf("SOP2/%s/%llu",sop_states[next],
+         (unsigned long long)(next==SOP_CHECKING?sop.inspection[n->index]:jid));
+     int k=n->index;
+-    if (sop.referral[k][0] && next!=SOP_IN_USE) {
++    if (sop.referral[k][0] && strcmp(why,"return_pending")) {
+         /* Keep the ticket discoverable after release, even if the job exits.
+-         * IN_USE retains the unmodified owner receipt for native shrink. */
++         * Only the return_pending receipt must stay bare during shrink. */
+         char *note=xstrdup_printf("%s/%s%s",n->comment,sop.referral[k],sop.finding[k]);
+         xfree(n->comment);
+         n->comment=note;
+@@ -141,15 +142,36 @@ static int _refer(job_record_t *j,const char *body)
+     if (!n || n->run_job_cnt!=1 || !bit_test(j->node_bitmap,n->index))
+         return EINVAL;
+     int k=n->index;
+-    if (sop.referral[k][0])
+-        return !strcmp(nonce,sop.referral[k]) && sop.reviewer[k]==j->job_id &&
+-               !strcmp(hint,sop.finding[k]) ? SLURM_SUCCESS : EBUSY;
+-    if (sop.health[k]!=SOP_NORMAL) return EBUSY;
+-    memcpy(sop.referral[k],nonce,sizeof(nonce));
+-    sop.reviewer[k]=j->job_id;
+-    memcpy(sop.finding[k],hint,strlen(hint)+1);
+-    _start_check(n);
+-    _sop_set(n,SOP_CHECKING,0,"owner_referral");
++    sop_health_t h=sop.health[k];
++    bool managed=h==SOP_VERIFIED || h==SOP_IN_USE;
++    if (sop.referral[k][0]) {
++        if (strcmp(nonce,sop.referral[k]) || sop.reviewer[k]!=j->job_id ||
++            (h!=SOP_CHECKING && !managed)) return EBUSY;
++        if (!*hint) return SLURM_SUCCESS;
++        /* One target per (kind,device). A new target retires the old round. */
++        size_t key=strrchr(hint,'/')-hint+1;
++        const char *at=sop.finding[k];
++        while (*at) {
++            if (!strncmp(at,hint,key)) return SLURM_SUCCESS;
++            for (int field=0; field<3; field++) {
++                at=strchr(at+1,'/');
++                if (!at) break;
++            }
++            if (!at) break;
++        }
++    } else {
++        if (h!=SOP_NORMAL && !managed) return EBUSY;
++        memcpy(sop.referral[k],nonce,sizeof(nonce));
++        sop.reviewer[k]=j->job_id;
++        sop.return_to_pool[k]=managed;
++    }
++    size_t offset=strlen(sop.finding[k]);
++    if (offset+strlen(hint)>=sizeof(sop.finding[k])) {
++        /* Never let a truncated set of targets certify a host. */
++        strcpy(sop.finding[k],"/incomplete/-/0");
++    } else memcpy(sop.finding[k]+offset,hint,strlen(hint)+1);
++    if (!managed) _start_check(n);
++    _sop_set(n,managed?h:SOP_CHECKING,managed?j->job_id:0,"owner_referral");
+     return SLURM_SUCCESS;
+ }
+ /* An owned source may leave while an owner referral is pending.
+@@ -161,8 +183,9 @@ static bool _can_depart(job_record_t *j, node_record_t *n)
+     /* A committed replacement is also a training host. Never treat the
+      * unconfirmed donor or a host awaiting return as a second source. */
+     if (sop.health[k]==SOP_VERIFIED) {
+-        char owner[48];
+-        snprintf(owner,sizeof(owner),"SOP2/VERIFIED/%u",j->job_id);
++        char owner[sizeof(sop.finding[0])+64];
++        snprintf(owner,sizeof(owner),"SOP2/VERIFIED/%u%s%s%s",j->job_id,
++                 sop.referral[k][0]?"/":"",sop.referral[k],sop.finding[k]);
+         return n->run_job_cnt==1 && !n->comp_job_cnt && n->comment &&
+                !strcmp(n->comment,owner);
+     }
+@@ -488,7 +511,7 @@ extern int ccld_node_command(update_node_msg_t *msg)
+     _sop_config();
+     h=sop.health[n->index];
+     for (int i=0;i<node_record_count;i++)
+-        if (sop.health[i]!=SOP_NORMAL && !sop.referral[i][0]) enrolled++;
++        if (sop.health[i]!=SOP_NORMAL && (!sop.referral[i][0] || sop.return_to_pool[i])) enrolled++;
+     if (!strncmp(op,"PRESSURE:",9)) return _pressure_report(op+9);
+     if (!strcmp(op,"PULSE") && (_rs_enabled() || _joint())) {
+         ccld_async_tick();
+@@ -516,15 +539,26 @@ extern int ccld_node_command(update_node_msg_t *msg)
+         ccld_async_tick();
+         return SLURM_SUCCESS;
+     }
+-    if (!strcmp(op,"CHECK") && _review_idle(n) &&
++    if (!strcmp(op,"RECHECK") && h==SOP_CHECKING && ticket[0] && _review_idle(n)) {
++        /* A repair following an inconclusive probe invalidates its callbacks. */
++        _start_check(n);
++        next=SOP_CHECKING;
++    }
++    else if (!strcmp(op,"CHECK") && _review_idle(n) &&
+         ((h==SOP_NORMAL && enrolled<sop.budget) || h==SOP_QUARANTINED || h==SOP_SUSPECT))
+     {
+         /* Global within this controller, including two checks in one tick. */
+         _start_check(n);
+         next=SOP_CHECKING;
+     }
+-    else if (!strcmp(op,"PASS") && h==SOP_CHECKING && _review_idle(n))
+-        next=ticket[0]?SOP_NORMAL:SOP_READY;
++    else if (h==SOP_CHECKING && _review_idle(n) &&
++             !strcmp(op,sop.finding[n->index][0]?"COVERED":"PASS")) {
++        /* A generic pool PASS cannot settle a device referral. Under DRAIN
++         * retain the ticket until the pool can recheck native eligibility. */
++        bool pool=!ticket[0] || sop.return_to_pool[n->index];
++        next=!pool?SOP_NORMAL:(_sop_idle(n)?SOP_READY:SOP_SUSPECT);
++        op="PASS";
++    }
+     else if (!strcmp(op,"FAIL") && h==SOP_CHECKING && (!ticket[0] || _review_idle(n)))
+         next=SOP_QUARANTINED;
+     else if (!strcmp(op,"SUSPECT") && (h==SOP_READY || h==SOP_LEASED) && !n->run_job_cnt)
+@@ -533,7 +567,8 @@ extern int ccld_node_command(update_node_msg_t *msg)
+     if (next!=SOP_CHECKING) sop.inspection[n->index]=0;
+     review_until[n->index]=0;
+     _sop_set(n,next,0,op);
+-    if (next==SOP_NORMAL && ticket[0]) {
++    if ((next==SOP_NORMAL || next==SOP_READY) && ticket[0]) {
++        sop.return_to_pool[n->index]=false;
+         ticket[0]='\0';
+         sop.reviewer[n->index]=0;
+         sop.finding[n->index][0]='\0';
+diff --git a/metastack/standby.inc b/metastack/standby.inc
+index 9cc90af..ab06e38 100644
+--- a/metastack/standby.inc
++++ b/metastack/standby.inc
+@@ -29,6 +29,7 @@ static bool _private(standby_t *p,job_record_t *j)
+     return n && !p->retired && !p->consent && !p->taken[0] && !p->local && !j->restart_cnt &&
+         j->nodes && !strcmp(j->nodes,p->membership) && j->node_bitmap &&
+         bit_test(j->node_bitmap,n->index) && sop.health[n->index]==SOP_IN_USE &&
++        !sop.referral[n->index][0] &&
+         n->run_job_cnt==1 && !IS_NODE_DRAIN(n) && !IS_NODE_DOWN(n) &&
+         !IS_NODE_COMPLETING(n);
+ }
+diff --git a/adapters/metastack/health.py b/adapters/metastack/health.py
+index 778b32c..c41395f 100644
+--- a/adapters/metastack/health.py
++++ b/adapters/metastack/health.py
+@@ -16,9 +16,16 @@ def _node(site, name):
+ 
+ def _read(node, ticket):
+     words = node.get("Comment", "").split("/")
+-    if len(words) not in (4, 7) or words[0] != "SOP2" or words[3] != ticket:
++    if (
++        (len(words) < 4 or (len(words) - 4) % 3)
++        or words[0] != "SOP2"
++        or words[3] != ticket
++    ):
+         return None
+     if not words[2].isdecimal() or words[1] not in (
++        "VERIFIED",
++        "IN_USE",
++        "READY",
+         "CHECKING",
+         "SUSPECT",
+         "NORMAL",
+@@ -45,10 +52,18 @@ def refer(channel, name, owned, ticket, finding=None):
+     hint = _finding(finding)
+     if name not in owned or not re.fullmatch("[0-9a-f]{16}", ticket):
+         raise ValueError("unscoped review")
+-    if _read(node, ticket) is None:
+-        if node.get("Comment", "").startswith(("SOP2/VERIFIED/", "SOP2/IN_USE/")):
+-            # Managed capacity already has a mandatory return inspection.
+-            return "inspect_on_return"
++
++    def matches():
++        if _read(node, ticket) is None:
++            return False
++        if not hint:
++            return True
++        return any(
++            f["kind"] == finding["kind"] and f["device"] == (finding["device"] or "-")
++            for f in _targets(node)
++        )
++
++    if not matches():
+         site.run(
+             "scontrol",
+             "update",
+@@ -57,8 +72,12 @@ def refer(channel, name, owned, ticket, finding=None):
+         )
+         node = _node(site, name)
+     result = _read(node, ticket)
+-    if not result or not node["Comment"].endswith("/" + ticket + hint):
++    if not result or not matches():
+         raise ValueError("unconfirmed site review")
++    if result[0] in ("VERIFIED", "IN_USE"):
++        if str(result[1]) != channel.job:
++            raise ValueError("foreign review owner")
++        return "inspect_on_return"
+     return result[0]
+ 
+ 
+@@ -72,10 +91,42 @@ def vacant(node):
+ 
+ def _ticket(node):
+     parts = node.get("Comment", "").split("/")
+-    if len(parts) in (4, 7) and re.fullmatch("[0-9a-f]{16}", parts[3]):
++    if len(parts) >= 4 and re.fullmatch("[0-9a-f]{16}", parts[3]):
+         return parts[3]
+ 
+ 
++def _targets(node):
++    fields = node["Comment"].split("/")[4:]
++    targets = []
++    for i in range(0, len(fields), 3):
++        kind, device, stamp = fields[i : i + 3]
++        target = dict(kind=kind, device=device, observed_ns=int(stamp))
++        _finding(target)
++        targets.append(target)
++    return targets
++
++
++def _verdict(detector, name, targets):
++    """Read the whole host and the exact components outside the controller lock."""
++    evidence = inspect_hosts(detector, [name])
++    if evidence is not None and name in evidence[1]:
++        return "FAIL"
++    unknown = evidence is None
++    probe = getattr(detector, "check_device", None)
++    for item in targets:
++        if not probe or item["device"] == "-" or item["kind"] == "incomplete":
++            unknown = True
++            continue
++        ok = probe(name, item["kind"], item["device"])
++        if ok is False:
++            return "FAIL"
++        if ok is not True:
++            unknown = True
++    if unknown:
++        return "unknown"
++    return "COVERED" if targets else "PASS"
++
++
+ def inspect_referral(site, detector, name):
+     """Run outside scheduler locks. A broken check cannot consume a round."""
+     node = _node(site, name)
+@@ -86,12 +137,11 @@ def inspect_referral(site, detector, name):
+     if not vacant(node):
+         return "busy"
+     try:
+-        evidence = inspect_hosts(detector, [name])
++        outcome = _verdict(detector, name, _targets(node))
+     except (OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError):
+         return "unknown"
+-    if evidence is None:
+-        return "unknown"
+-    outcome = "PASS" if name in evidence[0] else "FAIL"
++    if outcome == "unknown":
++        return outcome
+     # The controller checks the same round and native vacancy under lock.
+     site.run(
+         "scontrol",
+@@ -100,7 +150,8 @@ def inspect_referral(site, detector, name):
+         f"Comment=SOP2:RESULT:{before[1]}:{outcome}",
+     )
+     final = _read(_node(site, name), token)
+-    if final != ("NORMAL" if outcome == "PASS" else "QUARANTINED", 0):
++    allowed = ("QUARANTINED",) if outcome == "FAIL" else ("NORMAL", "READY", "SUSPECT")
++    if not final or final[1] != 0 or final[0] not in allowed:
+         raise ValueError("inspection result not confirmed")
+     return final[0]
+ 
+@@ -111,19 +162,22 @@ def disposition(site, name, ticket):
+     return result[0] if result else "unknown"
+ 
+ 
+-def review_return(site, detector, name, notify, *, repaired=False):
++def review_return(site, detector, name, notify, *, repaired=False, expected=None):
+     """One site worker pass. Operator recheck is explicit. Never undrain a node."""
+     site.isolate()
+     node = _node(site, name)
+     ticket = _ticket(node)
++    if expected and ticket != expected:
++        return None
+     before = ticket and _read(node, ticket)
+-    if not before or before[0] == "NORMAL":
++    if not before or before[0] in ("NORMAL", "READY"):
+         return None
+     if not vacant(node):
+         return "busy"
+     state, generation = before
+-    if state == "SUSPECT" or (state == "QUARANTINED" and repaired):
+-        site.run("scontrol", "update", "NodeName=" + name, "Comment=SOP2:CHECK")
++    if state == "SUSPECT" or (repaired and state in ("CHECKING", "QUARANTINED")):
++        command = f"RESULT:{generation}:RECHECK" if state == "CHECKING" else "CHECK"
++        site.run("scontrol", "update", "NodeName=" + name, "Comment=SOP2:" + command)
+         node = _node(site, name)
+         checked = _read(node, ticket)
+         if not checked or checked[0] != "CHECKING" or not vacant(node):
+@@ -138,8 +192,10 @@ def review_return(site, detector, name, notify, *, repaired=False):
+         # treating a still-quarantined host as a new diagnosis.
+         result = state
+     node = _node(site, name)
+-    expected = ("CHECKING", generation) if result == "unknown" else ("QUARANTINED", 0)
+-    if _read(node, ticket) != expected or not vacant(node):
++    expected_state = (
++        ("CHECKING", generation) if result == "unknown" else ("QUARANTINED", 0)
++    )
++    if _read(node, ticket) != expected_state or not vacant(node):
+         raise ValueError("superseded inspection")
+     if result == "QUARANTINED" and node["State"] == "IDLE":
+         try:
+@@ -155,7 +211,7 @@ def review_return(site, detector, name, notify, *, repaired=False):
+             # and report an unconfirmed native drain to the same operator.
+             pass
+         node = _node(site, name)
+-    if _read(node, ticket) != expected or not vacant(node):
++    if _read(node, ticket) != expected_state or not vacant(node):
+         raise ValueError("inspection changed during isolation")
+     drained = node["State"] == "IDLE+DRAIN"
+     action = (
+@@ -163,7 +219,7 @@ def review_return(site, detector, name, notify, *, repaired=False):
+         if result == "unknown"
+         else ("inspect_device" if drained else "check_isolation")
+     )
+-    hint = node["Comment"].split("/")[4:]
++    targets = _targets(node)
+     notify(
+         dict(
+             node=name,
+@@ -172,11 +228,9 @@ def review_return(site, detector, name, notify, *, repaired=False):
+             drained=drained,
+             action=action,
+             reason=node.get("Reason"),
+-            finding=(
+-                dict(kind=hint[0], device=hint[1], observed_ns=int(hint[2]))
+-                if hint
+-                else None
+-            ),
++            finding=targets[0] if targets else None,
++            targets=targets,
++            **({"recheck": generation} if repaired else {}),
+         )
+     )
+     if action == "check_isolation":
+@@ -198,6 +252,8 @@ def notify_inbox(directory, event):
+         raise ValueError("invalid review notification")
+     if event.get("action") == "check_isolation":
+         key += "-unconfirmed"
++    if "recheck" in event:
++        key += f'-recheck-{int(event["recheck"])}'
+     target = folder / (key + ".json")
+     with NamedTemporaryFile("w", dir=folder) as tmp:
+         json.dump(event, tmp, allow_nan=False)
+@@ -208,3 +264,76 @@ def notify_inbox(directory, event):
+             if json.loads(target.read_text()) != event:
+                 raise ValueError("conflicting notification")
+     return target
++
++
++class ReleaseInspector:
++    """Site process. Poll the existing private inventory, independent of any job."""
++
++    def __init__(self, site, detector, notify):
++        self.site, self.detector, self.notify = site, detector, notify
++        self.waiting = {}
++
++    def poll(self, repairs=()):
++        """A repair acknowledgement names the node and ticket, never a verdict."""
++        self.site.isolate()
++        raw = self.site.run("scontrol", "-d", "-o", "show", "nodes")
++        changes = []
++        for line in raw.splitlines():
++            row = self.site.fields(line)
++            ticket = _ticket(row)
++            if not ticket or not vacant(row):
++                continue
++            node = row["NodeName"]
++            key = (node, ticket)
++            record = _read(row, ticket)
++            if not record:
++                continue
++            state, generation = record
++            if state in ("NORMAL", "READY", "VERIFIED", "IN_USE"):
++                continue
++            previous = self.waiting.get(node)
++            if (
++                previous == (ticket, state, generation, row.get("State"))
++                and key not in repairs
++            ):
++                continue
++            try:
++                result = review_return(
++                    self.site,
++                    self.detector,
++                    node,
++                    self.notify,
++                    repaired=key in repairs,
++                    expected=ticket,
++                )
++            except (
++                OSError,
++                RuntimeError,
++                ValueError,
++                subprocess.SubprocessError,
++            ) as error:
++                # One unavailable node must not starve other pending reviews.
++                import logging
++
++                logging.getLogger(__name__).warning(
++                    "Inspection pending on %s: %s", node, error
++                )
++                continue
++            if result in ("busy", None):
++                continue
++            after = _node(self.site, node)
++            now = _read(after, ticket)
++            if now and (result == "unknown" or result in ("QUARANTINED", "SUSPECT")):
++                self.waiting[node] = (ticket, *now, after.get("State"))
++            else:
++                self.waiting.pop(node, None)
++            changes.append(
++                dict(
++                    node=node,
++                    ticket=ticket,
++                    result=result,
++                    targets=_targets(row),
++                    state=after["State"],
++                )
++            )
++        return changes

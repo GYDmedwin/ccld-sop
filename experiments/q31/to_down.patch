@@ -1,0 +1,219 @@
+diff --git a/adapters/assistance.py b/adapters/assistance.py
+index 68bdaa2..2e86b43 100644
+--- a/adapters/assistance.py
++++ b/adapters/assistance.py
+@@ -50,6 +50,15 @@ class JobAssistance(JobOutbox):
+             common = first["step"]
+         self.request(reason, common, hold["request"], progress)
+ 
++    def withdraw(self, common):
++        self._publish(
++            ticket=self.last.ticket,
++            state="withdrawn",
++            reason=self.last.reason,
++            common=common,
++            request=None,
++        )
++
+     def evaluate(self, plan, facts, follow_up, overdue, session):
+         self.poll()
+         progress = (
+@@ -82,10 +91,4 @@ class JobAssistance(JobOutbox):
+         # Only the job's request ends here. An inspection, a change of ownership
+         # or a HOLD cannot be resolved by an ordinary progress message.
+         if self.last and self.last.state == "open" and not self.last.request:
+-            self._publish(
+-                ticket=self.last.ticket,
+-                state="withdrawn",
+-                reason=self.last.reason,
+-                common=facts.common_update,
+-                request=None,
+-            )
++            self.withdraw(facts.common_update)
+diff --git a/adapters/cm.py b/adapters/cm.py
+index 47fe091..ed0dbe1 100644
+--- a/adapters/cm.py
++++ b/adapters/cm.py
+@@ -298,6 +298,8 @@ class Planner:
+         if common != self.updated:
+             self.updated = common
+             self.progress_at = now
++        if self.capacity and self.capacity.hold:
++            self.capacity.recheck()
+         if self.alarm_at is not None and common and common > self.alarm_at:
+             self.alarm_at = None
+         alarm = bool(view.alerts or view.pair_waits or self.alarm_at is not None)
+diff --git a/adapters/coordination.py b/adapters/coordination.py
+index 835c882..27d0cc8 100644
+--- a/adapters/coordination.py
++++ b/adapters/coordination.py
+@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import asdict
+ import json
+ import secrets
++import subprocess
+ import time
+ 
+ from ccld_sop.capacity import CapacityPort, Request, demand
+@@ -306,6 +307,14 @@ class Coordination:
+         )
+         if receipt.get("site_reason"):
+             self.hold["site_reason"] = receipt["site_reason"]
++        if (
++            reason in ("invalidated_request", "capacity_exhausted")
++            and request == self.need
++            and request.minimum
++            and not (self.operation or self.activated or first)
++        ):
++            self.hold["retained"] = sorted(request.retained)
++            self.hold["survivors"] = self.needs_replay
+         self.record("escalated", **self.hold)
+         from cluster_manager.runtime.sop import atomic_json
+ 
+@@ -319,6 +328,88 @@ class Coordination:
+             )
+         self.finished(check=reason)
+ 
++    def recheck(self):
++        """Consume one site fact before normal planning. Never replay a plan."""
++        h, p = self.hold, self.planner
++        if (
++            not h
++            or not h.get("retained")
++            or not self.bound_assistance
++            or self.activated
++            or self.operation
++            or self.resumption
++            or h.get("first")
++            or h["reason"] not in ("invalidated_request", "capacity_exhausted")
++            or self.assistance.disabled
++            or self.assistance.volatile
++        ):
++            return
++        req, last = h["request"], self.assistance.last
++        if (
++            not last
++            or last.state != "open"
++            or last.request != req
++            or last.progress == "advanced"
++            or (self.need and self.need.request_id != req)
++            or (self.job_id, h["attempt"], h["epoch"]) != self.port.scope
++            or p.inbox.binding != dict(attempt=h["attempt"], epoch=h["epoch"])
++        ):
++            return
++        dp = p.dp if h["survivors"] else None
++        if h["survivors"] and (
++            not dp
++            or dp.phase not in ("HOLD", "WAITING_CAPACITY")
++            or not dp.request
++            or dp.request["request"] != req
++            or dp.plan
++        ):
++            return
++        path = p.root / "hold.json"
++        marker = p.root / f"handover-{req}.json"
++        expected = dict(
++            job=self.job_id,
++            **p.inbox.binding,
++            request=req,
++            ticket=last.ticket,
++            revision=last.revision,
++            status="NO_CAPACITY",
++            allocation=h["retained"],
++        )
++        try:
++            if json.loads((p.root / "recheck.json").read_text()) != expected:
++                return
++            if json.loads(path.read_text()) != h:
++                return
++            if h["reason"] == "invalidated_request":
++                if json.loads(marker.read_text()) != dict(
++                    action="withdraw", request=req
++                ):
++                    return
++            elif marker.exists():
++                return
++            if self.port.confirm_unused(req, h["retained"]) is not True:
++                return
++            path.replace(p.root / f"reviewed-{req}.json")
++        except (
++            ValueError,
++            KeyError,
++            TypeError,
++            OSError,
++            RuntimeError,
++            subprocess.SubprocessError,
++        ):
++            return
++        self.need = self.delivery = self.hold = None
++        self.origin = self.origin_exits = None
++        self.needs_replay = False
++        if dp:
++            # _survivor_point still validates current workers and committed step.
++            dp.request = dict(dp.request, request=secrets.token_hex(8))
++            dp.phase = "WAITING_CAPACITY"
++        p.refresh = p.dirty = True
++        self.assistance.withdraw(p.updated)
++        self.record("rechecked", **expected)
++
+     def reconsider(self, facts):
+         """Revalidate a minimum request before the native readback can claim it."""
+         req = self.need
+diff --git a/adapters/metastack/__init__.py b/adapters/metastack/__init__.py
+index a9a1caa..574fbaf 100644
+--- a/adapters/metastack/__init__.py
++++ b/adapters/metastack/__init__.py
+@@ -135,6 +135,20 @@ class MetaStack:
+             raise RuntimeError("withdrawal not confirmed")
+         ch.sent = self.submitted = None
+ 
++    def confirm_unused(self, request, retained):
++        """Re-read the original reply without claiming a grant or cancelling."""
++        ch = self.channel
++        if ch.sent not in (None, request) or (
++            self.submitted and self.submitted[0].request_id != request
++        ):
++            return False
++        reply = ch.s.run("squeue", "-h", "-j", self.scope[0], "-o", "%k").split(":")
++        if len(reply) != 3 or reply[:2] != ["NO_CAPACITY", request]:
++            return False
++        ch.verify(retained)
++        ch.sent = self.submitted = None
++        return True
++
+     def reconcile(self, request, allocation):
+         """Read the original allocation without issuing another claim."""
+         if (request.job_id, request.attempt, request.epoch) != self.scope:
+diff --git a/metastack/assistance.inc b/metastack/assistance.inc
+index 5c6091b..97e5778 100644
+--- a/metastack/assistance.inc
++++ b/metastack/assistance.inc
+@@ -66,6 +66,18 @@ static void _store_advisories(job_record_t *j,const char *help,const char *descr
+     last_job_update=time(NULL);
+ }
+ 
++/* HELP acknowledgements can race the next NEED. Match the original
++ * controller record, even when the current mailbox already moved on. */
++static bool _unused_minimum(uint32_t job,const char *nonce)
++{
++    for (unsigned i=sop.count; i-- > 0;) {
++        sop_req_t *q=&sop.queue[i];
++        if (q->jid==job && !strcmp(q->nonce,nonce))
++            return q->minimum && q->stage==SOP_DECLINED;
++    }
++    return false;
++}
++
+ static int _sop_help(job_record_t *j,const char *msg)
+ {
+     sop_help_t r;
+@@ -81,7 +93,8 @@ static int _sop_help(job_record_t *j,const char *msg)
+     if ((prior && atoi(r.revision)<=atoi(a.h.revision)) ||
+         (active && !same) || (same && !active) ||
+         (withdraw && (!active || strcmp(r.reason,a.h.reason))) ||
+-        (active && strcmp(a.h.request,"-") && strcmp(r.request,a.h.request)))
++        (active && strcmp(a.h.request,"-") && strcmp(r.request,a.h.request) &&
++         !(withdraw && !strcmp(r.request,"-") && _unused_minimum(j->job_id,a.h.request))))
+         return EINVAL;
+     _store_advisories(j,msg,a.description);
+     info("SOP_HELP job=%u record=%s",j->job_id,msg);

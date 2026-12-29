@@ -1,12 +1,13 @@
 """Attempt-scoped, exceptional runtime evidence. No recovery or placement policy."""
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import replace
 from uuid import uuid4
 import json
 import time
 
-from adapters.hardware import HostProbe, SOURCES, finding_kind, pci_address
+from adapters.hardware import HostProbe, ProbeWorker, SOURCES, finding_kind, pci_address
 from adapters.probe_link import ProbeLink
 from ccld_sop.runtime import HardwareEvidence, RuntimeEvent
 
@@ -19,13 +20,19 @@ def exit_key(row):
 
 
 def transport_key(row):
-    # A switch at a drained boundary precedes the first transfer on the new path.
-    if row.get("event") not in ("boundary_switch", "rx_cq_error", "failed"):
+    # The readback and any later switch describe the same next transfer.
+    # Healthy peers may participate in both. Only IBV_QPS_ERR is evidence.
+    event = row.get("event")
+    boundary = event in ("qp_readback", "boundary_switch")
+    if boundary:
+        if type(row.get("status")) is not int or row["status"] != 6:
+            return None
+    elif event not in ("rx_cq_error", "failed"):
         return None
-    seq = row.get("completed") if row["event"] == "boundary_switch" else row.get("seq")
+    seq = row.get("completed") if boundary else row.get("seq")
     if type(row.get("id")) is not int or type(seq) is not int or seq < 0:
         return None
-    return ("transport", row["id"], seq + int(row["event"] == "boundary_switch"))
+    return ("transport", row["id"], seq + int(boundary))
 
 
 def rdma_key(row):
@@ -129,6 +136,7 @@ class RuntimeEvents:
         self.job = job
         self.view = view
         self.probe = probe
+        self.worker = None
         self.items = OrderedDict()
         self.hardware = OrderedDict()
         self.starts = {}
@@ -154,8 +162,22 @@ class RuntimeEvents:
                     entry = interval["first_late_entry"]
                     yield ("communication", *self.view.operation_key(entry))
 
+    @contextmanager
+    def background_probe(self):
+        """Keep decisions and late evidence merging on the job event loop."""
+        if self.worker is not None or self.probe is None:
+            raise RuntimeError("requires one local probe")
+        self.worker = ProbeWorker(self.probe)
+        try:
+            yield
+        finally:
+            self.worker.close(self)
+            self.worker = None
+
     def take(self):
         """Coalesce a batch and expose just the fields needed by the job."""
+        if self.worker:
+            self.worker.collect(self)
         updates = []
         first = set(self._first_entries()) if self.skew_changed else set()
         self.skew_changed = False
@@ -186,6 +208,8 @@ class RuntimeEvents:
             self.sent[key] = event
             updates.append(event)
         self.changed.clear()
+        if self.worker:
+            self.worker.submit(self)
         if self.gaps - self.reported_gaps:
             self.reported_gaps.update(self.gaps)
             updates.append(
@@ -255,7 +279,7 @@ class RuntimeEvents:
         )
 
     def begin_batch(self):
-        if self.probe:
+        if self.probe and not self.worker:
             self.probe.begin_batch()
         self.entries.clear()
 
@@ -368,7 +392,10 @@ class RuntimeEvents:
             if sample and rdma and sample["observed_ns"] < rdma["observed_ns"]:
                 sample = None
             if self.probe and host == self.probe.host and not sample:
-                sample = self._attach(key, self.probe.sample())
+                if self.worker:
+                    self.worker.request(key, (rdma or {}).get("observed_ns", 0))
+                else:
+                    sample = self._attach(key, self.probe.sample())
             elif (
                 self.probe
                 and not sample
@@ -600,10 +627,6 @@ class RuntimeEvents:
         key = transport_key(row)
         if key is None:
             return
-        # A healthy peer can follow the same path switch. Only the endpoint
-        # with the error-state readback is a reporting rank.
-        if row["event"] == "boundary_switch" and row.get("status") != 6:
-            return
         rank, peer = row.get("rank"), row.get("peer")
         if (
             type(rank) is not int
@@ -617,10 +640,10 @@ class RuntimeEvents:
         if self.items.get(key, {}).get("delivered"):
             return
         ends = dict(self.items.get(key, {}).get("endpoints", {}))
-        ends[str(rank)] = dict(
-            nic=row.get("nic"),
-            port=row.get("port"),
-        )
+        # Older readbacks can lack a device name. A delayed copy must not
+        # erase a known endpoint or drop its attached hardware evidence.
+        if str(rank) not in ends or (row.get("nic") and row.get("port")):
+            ends[str(rank)] = dict(nic=row.get("nic"), port=row.get("port"))
         self._emit(
             key,
             "transport",

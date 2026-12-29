@@ -4,9 +4,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 import json
 import secrets
+import subprocess
 import time
 
 from ccld_sop.capacity import CapacityPort, Request, demand
+from ccld_sop.elastic import ElasticPlan
 from ccld_sop.policy import Action, Plan
 from .checkpoints import CheckpointRestart, claim, distinct
 
@@ -20,7 +22,9 @@ class Coordination:
         self.job_id = str(job_id)
         self.budget_ms = budget_ms
         self.profile = profile or {}
-        self.queue = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capacity")
+        # Only a read-only lookup may overlap the original, possibly blocked reply.
+        workers = 2 if getattr(port, "supports_delivery_lookup", False) is True else 1
+        self.queue = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="capacity")
         self.pending = self.last_window = self.need = self.delivery = None
         self.hold = None
         self.checkpoints = None
@@ -72,7 +76,7 @@ class Coordination:
             self.reports.execution(*self.operation, first=first, check=check)
         self.operation = None
 
-    def bind_checkpoint(self, retire, launch):
+    def bind_checkpoint(self, retire, launch, *, elastic=None):
         """Explicit opt-in. Bind while all original workers are still registered."""
         if (
             self.need
@@ -82,7 +86,7 @@ class Coordination:
             or getattr(self.planner, "executor", None) is self
         ):
             raise ValueError("cannot change executor during handoff")
-        self.checkpoints = CheckpointRestart(self.planner, retire, launch)
+        self.checkpoints = CheckpointRestart(self.planner, retire, launch, elastic=elastic)
 
     def enable_execution(self, *, read_dp=None, restart=None):
         """Opt into execution by the manager's existing publish loop.
@@ -112,6 +116,8 @@ class Coordination:
     def dispatch(self):
         """Consume the current publication once. WAIT and CONTINUE are observations."""
         p = self.planner
+        if getattr(p, "job_link", None) and not p.job_link.active:
+            return
         plan = p.previous
         if not plan or plan["action"] in (Action.CONTINUE, Action.WAIT):
             return
@@ -209,6 +215,21 @@ class Coordination:
             except Exception as error:
                 self.record("quote_failed", error=type(error).__name__)
         if window != self.last_window:
+            # Drain an old reply first. This test only suppresses a *new* ASK.
+            # Do not consume the window, as a new estimate can change the answer.
+            if "stay_s" in report and self.profile:
+                from .performance import handover, initialization
+
+                inbox = self.planner.inbox
+                init = None
+                if not getattr(self, "elastic_return", None) and "pause_s" not in self.profile:
+                    obs = getattr(inbox, "_transport_health", None)
+                    init = initialization(getattr(inbox, "start", None),
+                                          getattr(obs, "layouts", {}).get(0))
+                timing = handover({**self.profile, **binding}, init)
+                if timing and report["stay_s"] <= timing.typical:
+                    report.update(pause_s=timing.typical, handover=asdict(timing))
+                    return None
             request = Request(
                 self.job_id,
                 **binding,
@@ -303,6 +324,14 @@ class Coordination:
         )
         if receipt.get("site_reason"):
             self.hold["site_reason"] = receipt["site_reason"]
+        if (
+            reason in ("invalidated_request", "capacity_exhausted")
+            and request == self.need
+            and request.minimum
+            and not (self.operation or self.activated or first)
+        ):
+            self.hold["retained"] = sorted(request.retained)
+            self.hold["survivors"] = self.needs_replay
         self.record("escalated", **self.hold)
         from cluster_manager.runtime.sop import atomic_json
 
@@ -310,8 +339,93 @@ class Coordination:
         # A failed actuator can retire the planner before another evaluation.
         # Persist the handoff separately even if nothing was executed.
         if self.assistance:
-            self.assistance.handoff(self.hold, self.planner.updated)
+            self.assistance.handoff(
+                self.hold, self.planner.updated,
+                "interrupted" if getattr(self, "interrupted", False) else "unconfirmed",
+            )
         self.finished(check=reason)
+
+    def recheck(self):
+        """Consume one site fact before normal planning. Never replay a plan."""
+        h, p = self.hold, self.planner
+        if (
+            not h
+            or not h.get("retained")
+            or not self.bound_assistance
+            or self.activated
+            or self.operation
+            or self.resumption
+            or h.get("first")
+            or h["reason"] not in ("invalidated_request", "capacity_exhausted")
+            or self.assistance.disabled
+            or self.assistance.volatile
+        ):
+            return
+        req, last = h["request"], self.assistance.last
+        if (
+            not last
+            or last.state != "open"
+            or last.request != req
+            or last.progress == "advanced"
+            or (self.need and self.need.request_id != req)
+            or (self.job_id, h["attempt"], h["epoch"]) != self.port.scope
+            or p.inbox.binding != dict(attempt=h["attempt"], epoch=h["epoch"])
+        ):
+            return
+        dp = p.dp if h["survivors"] else None
+        if h["survivors"] and (
+            not dp
+            or dp.phase not in ("HOLD", "WAITING_CAPACITY")
+            or not dp.request
+            or dp.request["request"] != req
+            or dp.plan
+        ):
+            return
+        path = p.root / "hold.json"
+        marker = p.root / f"handover-{req}.json"
+        expected = dict(
+            job=self.job_id,
+            **p.inbox.binding,
+            request=req,
+            ticket=last.ticket,
+            revision=last.revision,
+            status="NO_CAPACITY",
+            allocation=h["retained"],
+        )
+        try:
+            if json.loads((p.root / "recheck.json").read_text()) != expected:
+                return
+            if json.loads(path.read_text()) != h:
+                return
+            if h["reason"] == "invalidated_request":
+                if json.loads(marker.read_text()) != dict(
+                    action="withdraw", request=req
+                ):
+                    return
+            elif marker.exists():
+                return
+            if self.port.confirm_unused(req, h["retained"]) is not True:
+                return
+            path.replace(p.root / f"reviewed-{req}.json")
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            OSError,
+            RuntimeError,
+            subprocess.SubprocessError,
+        ):
+            return
+        self.need = self.delivery = self.hold = None
+        self.origin = self.origin_exits = None
+        self.needs_replay = False
+        if dp:
+            # _survivor_point still validates current workers and committed step.
+            dp.request = dict(dp.request, request=secrets.token_hex(8))
+            dp.phase = "WAITING_CAPACITY"
+        p.refresh = p.dirty = True
+        self.assistance.withdraw(p.updated)
+        self.record("rechecked", **expected)
 
     def reconsider(self, facts):
         """Revalidate a minimum request before the native readback can claim it."""
@@ -370,6 +484,31 @@ class Coordination:
                 return self._shrink_plan()
             return
         p = self.planner
+        # Resolve partial device loss within the existing grant before a host
+        # restart or a minimum request. A live survivor replay has its own proof.
+        if (
+            self.checkpoints
+            and self.checkpoints.elastic is not None
+            and facts.replay_from is None
+            and facts.checkpoint is not None
+            and (
+                plan.action in (Action.RESTART, Action.REPLACE)
+                or plan.reason == "no_authorized_spare"
+            )
+        ):
+            if getattr(self, "move", None) or (self.pending and not self.pending[1].done()):
+                return Plan(Action.WAIT, "pending_delivery")
+            self.pending = None  # a completed advisory quote has no resource rights
+            try:
+                choice = self.checkpoints.partition(facts.checkpoint)
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+                return Plan(Action.WAIT, "unverified_partition")
+            if choice is not None:
+                hosts, command, _ = choice
+                return ElasticPlan(
+                    Action.SHRINK, "elastic_checkpoint", hosts, "elastic_checkpoint",
+                    facts.checkpoint, partition=command,
+                )
         # Owned standby use has a receipt from the owner path. A surplus
         # inventory entry alone cannot bind the executor to a replacement.
         if plan.action == Action.REPLACE and getattr(p, "executor", None) is self:
@@ -430,7 +569,7 @@ class Coordination:
         self.port.submit(req, self.budget_ms)
 
     def execute_checkpoint(self, plan):
-        """Same-host restart or one required replacement, using the CM plan."""
+        """Execute a fixed restart, replacement or job-local checkpoint reshard."""
         p, engine, req = self.planner, self.checkpoints, self.need
         if (
             self.hold
@@ -441,14 +580,21 @@ class Coordination:
             or p.pending
             or json.loads(p.path.read_text()) != plan
             or plan["job"] != p.manager.job_name
-            or plan["scope"] != "whole_job"
+            or plan["scope"] not in ("whole_job", "elastic_checkpoint")
             or any(plan.get(k) != v for k, v in p.inbox.binding.items())
             or tuple(plan["original"]) != engine.layout.hosts
             or getattr(self, "move", None)
         ):
             raise ValueError("unauthorized checkpoint restart")
         old, target = engine.layout.hosts, tuple(plan["target"])
-        engine.layout.check_target(target)
+        elastic = plan["scope"] == "elastic_checkpoint"
+        if not elastic:
+            engine.layout.check_target(target)
+        elif (
+            req or not engine.elastic
+            or plan["action"] != Action.SHRINK or not plan.get("partition")
+        ):
+            raise ValueError("unauthorized elastic restart")
         step = plan["from_step"]
         if req:
             if (
@@ -480,7 +626,7 @@ class Coordination:
                 raise ValueError("unmatched minimum grant")
             receipt = self.delivery
         else:
-            if plan["action"] != Action.RESTART or old != target:
+            if not elastic and (plan["action"] != Action.RESTART or old != target):
                 raise ValueError("unauthorized local restart")
             req = Request(
                 self.job_id,
@@ -489,7 +635,7 @@ class Coordination:
                 update=step,
                 minimum=0,
                 target=1,
-                retained=distinct(old)
+                retained=distinct(target)
             )
             receipt = dict(
                 status="LOCAL", allocation=list(p.resources.owned or req.retained)
@@ -511,6 +657,8 @@ class Coordination:
                 checkpoint=step,
                 hosts=list(target),
             )
+            if elastic:
+                activation["partition"] = plan["partition"]
             self.record("activate", plan=activation)
             proof = engine.run(activation, req, receipt["allocation"])
             self.record("resumed", proof=proof)

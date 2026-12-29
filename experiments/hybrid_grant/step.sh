@@ -56,6 +56,7 @@ addr(){ getent ahostsv4 "${hosts[$1]}"|awk 'NR==1{print $1}'; }
 [[ $(addr "$r") == "$local_ip" ]]
 export RDMA_LOCAL_IP=$local_ip MASTER_ADDR=$(addr 0) WORLD_SIZE=16 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export MASTER_PORT=$((22000+(SLURM_JOB_ID+37*SLURM_STEP_ID)%8000))
+unset SOP_GATE_TRIAL CCLD_SOP_LEGACY_REROUTE
 unset TEST_RAIL TEST_BACKUP_GAP_US
 export WORK=${HG_WORK:-800} HG_ARM=${HG_ARM:-auto}
 if [[ "$HG_ARM" == stream ]]; then

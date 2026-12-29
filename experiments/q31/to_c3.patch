@@ -1,0 +1,306 @@
+diff --git a/adapters/assistance.py b/adapters/assistance.py
+index 41b10ea..68bdaa2 100644
+--- a/adapters/assistance.py
++++ b/adapters/assistance.py
+@@ -14,10 +14,14 @@ class JobAssistance(JobOutbox):
+     def send(self, row):
+         self.port.report_assistance(row)
+ 
+-    def request(self, reason, common, request=None):
++    def request(self, reason, common, request=None, progress="unconfirmed"):
+         old = self.last
+         active = old and old.state == "open"
+-        if active and (old.reason, old.request) == (reason, request):
++        if active and (old.reason, old.request, old.progress) == (
++            reason,
++            request,
++            progress,
++        ):
+             return
+         self._publish(
+             ticket=old.ticket if active else secrets.token_hex(8),
+@@ -25,20 +29,34 @@ class JobAssistance(JobOutbox):
+             reason=reason,
+             common=common,
+             request=request,
++            progress=progress,
+         )
+ 
+-    def handoff(self, hold, common):
++    def handoff(self, hold, common, progress="unconfirmed"):
+         # Keep the execution policy's old HOLD reason. A matching controller
+         # receipt can tell the site exactly which deadline or lease ended.
+         reason = hold["reason"]
+         if reason == "capacity_exhausted" and hold.get("site_reason"):
+             reason = "capacity_" + hold["site_reason"]
+-        self.request(reason, common, hold["request"])
++        # A handoff acknowledgement can be missing after verified resumption.
++        first = hold.get("first")
++        if (
++            isinstance(first, dict)
++            and first.get("request") == hold["request"]
++            and type(first.get("step")) is int
++            and first["step"] > 0
++        ):
++            progress = "advanced"
++            common = first["step"]
++        self.request(reason, common, hold["request"], progress)
+ 
+     def evaluate(self, plan, facts, follow_up, overdue, session):
+         self.poll()
++        progress = (
++            "interrupted" if facts.interrupted and not facts.conflict else "unconfirmed"
++        )
+         if session.hold:
+-            self.handoff(session.hold, facts.common_update)
++            self.handoff(session.hold, facts.common_update, progress)
+             return
+         # The ordinary scheduler queue and an in-flight delivery already have
+         # an owner. A local observation gap can be transient during startup.
+@@ -57,7 +75,9 @@ class JobAssistance(JobOutbox):
+                     in ("reconcile_allocation", "missing_checkpoint_executor")
+                 )
+             ):
+-                self.request(follow_up["reason"], facts.common_update)
++                self.request(
++                    follow_up["reason"], facts.common_update, progress=progress
++                )
+             return
+         # Only the job's request ends here. An inspection, a change of ownership
+         # or a HOLD cannot be resolved by an ordinary progress message.
+diff --git a/adapters/cm.py b/adapters/cm.py
+index b1b09ea..47fe091 100644
+--- a/adapters/cm.py
++++ b/adapters/cm.py
+@@ -94,7 +94,8 @@ class Planner:
+         self.updated = None
+         self.last_coverage = None
+         self.last_follow_up = None
+-        self.site_check = None
++        from adapters.inspection import JobCheck
++        self.site_check = JobCheck(self.root)
+         self.progress_at = time.monotonic()
+         self.alarm_at = None
+         self.transport = False
+@@ -386,6 +387,7 @@ class Planner:
+         benefit = None
+         try:
+             if session:
++                session.interrupted = facts.interrupted and not facts.conflict
+                 session.reconsider(facts)
+                 session.poll()
+             if (not session or not session.hold) and (
+diff --git a/adapters/coordination.py b/adapters/coordination.py
+index d96430e..835c882 100644
+--- a/adapters/coordination.py
++++ b/adapters/coordination.py
+@@ -313,7 +313,10 @@ class Coordination:
+         # A failed actuator can retire the planner before another evaluation.
+         # Persist the handoff separately even if nothing was executed.
+         if self.assistance:
+-            self.assistance.handoff(self.hold, self.planner.updated)
++            self.assistance.handoff(
++                self.hold, self.planner.updated,
++                "interrupted" if getattr(self, "interrupted", False) else "unconfirmed",
++            )
+         self.finished(check=reason)
+ 
+     def reconsider(self, facts):
+diff --git a/adapters/metastack/__init__.py b/adapters/metastack/__init__.py
+index 880f2a2..a9a1caa 100644
+--- a/adapters/metastack/__init__.py
++++ b/adapters/metastack/__init__.py
+@@ -195,5 +195,6 @@ class MetaStack:
+                 row.reason,
+                 row.common,
+                 row.request,
++                *((row.progress,) if row.progress != "unconfirmed" else ()),
+             ),
+         )
+diff --git a/metastack/assistance.inc b/metastack/assistance.inc
+index dd2fd4f..5c6091b 100644
+--- a/metastack/assistance.inc
++++ b/metastack/assistance.inc
+@@ -3,7 +3,7 @@
+  * the help record, when present. The remainder is the existing impact text. */
+ typedef struct {
+     char attempt[97], epoch[10], revision[10], observed[20];
+-    char ticket[17], state[10], reason[65], common[11], request[17];
++    char ticket[17], state[10], reason[65], common[11], request[17], progress[13];
+ } sop_help_t;
+ 
+ static bool _help_parse(const char *s, sop_help_t *r)
+@@ -12,7 +12,9 @@ static bool _help_parse(const char *s, sop_help_t *r)
+     return sscanf(s,"SOP3:HELP:%96[a-zA-Z0-9_.:-]/%9[0-9]/%9[0-9]/%19[0-9]/"
+                     "%16[0-9a-f]/%9[a-z]/%64[a-z0-9_]/%10[0-9-]/%16[0-9a-f-]%n",
+                   r->attempt,r->epoch,r->revision,r->observed,r->ticket,r->state,
+-                  r->reason,r->common,r->request,&used)==9 && used && !s[used] &&
++                  r->reason,r->common,r->request,&used)==9 && used &&
++           (!s[used] || (!strcmp(r->state,"open") &&
++              (!strcmp(s+used,"/interrupted") || !strcmp(s+used,"/advanced")))) &&
+            atoi(r->revision) && strtoull(r->observed,NULL,10) &&
+            strlen(r->ticket)==16 &&
+            (!strcmp(r->state,"open") || !strcmp(r->state,"withdrawn")) &&
+@@ -83,5 +85,6 @@ static int _sop_help(job_record_t *j,const char *msg)
+         return EINVAL;
+     _store_advisories(j,msg,a.description);
+     info("SOP_HELP job=%u record=%s",j->job_id,msg);
++    info("SOP_SITE HELP job=%u record=%s",j->job_id,msg);
+     return SLURM_SUCCESS;
+ }
+diff --git a/metastack/ccld_async.inc b/metastack/ccld_async.inc
+index 3949d33..4295382 100644
+--- a/metastack/ccld_async.inc
++++ b/metastack/ccld_async.inc
+@@ -26,7 +26,7 @@ typedef struct {
+     unsigned progress,remaining,redo;
+ } sop_req_t;
+ static struct {
+-    sop_req_t queue[SOP_LIMIT];
++    sop_req_t queue[SOP_LIMIT], *returning[SOP_LIMIT];
+     sop_health_t health[SOP_LIMIT];
+     unsigned count, budget, guard, fixed;
+     uint64_t inspection[SOP_LIMIT], last_inspection;
+@@ -110,6 +110,14 @@ static void _sop_set(node_record_t *n,sop_health_t next,uint32_t jid,const char
+         xfree(n->comment);
+         n->comment=note;
+     }
++    if (sop.referral[k][0])
++        info("SOP_SITE DEVICE job=%u node=%s ticket=%s state=%s drain=%d",sop.reviewer[k],
++             n->name,sop.referral[k],sop_states[next],IS_NODE_DRAIN(n)?1:0);
++    if (next==SOP_SUSPECT && sop.returning[k]) {
++        sop_req_t *r=sop.returning[k];
++        info("SOP_SITE RELEASE job=%u request=%s node=%s",r->jid,r->nonce,n->name);
++        sop.returning[k]=NULL;
++    }
+     last_node_update=time(NULL);
+ }
+ static sop_req_t *_sop_parent(uint32_t id)
+@@ -214,6 +222,10 @@ static void _sop_reply(sop_req_t *r, const char *status, const char *why)
+             j->comment=xstrdup_printf("%s:%s:%s",status,r->nonce,r->slot?r->slot->name:"none");
+         last_job_update=time(NULL);
+     }
++    if (!strcmp(status,"DELIVERED") || !strcmp(status,"VERIFIED") || !strcmp(status,"NO_CAPACITY"))
++        info("SOP_SITE RESOURCE job=%u request=%s status=%s target=%s source=%s ticket=%s",
++             r->jid,r->nonce,status,r->slot?r->slot->name:"-",r->source?r->source->name:"-",
++             r->source && sop.referral[r->source->index][0]?sop.referral[r->source->index]:"-");
+     info("SOP_ASYNC decision job=%u request=%s status=%s node=%s reason=%s elapsed_ms=%llu",
+          r->jid,r->nonce,status,r->slot?r->slot->name:"none",why,
+          (unsigned long long)(_sop_now()-r->created));
+@@ -445,6 +457,7 @@ extern void ccld_async_tick(void)
+                 /* No ACK. Only native completion closes the handoff, and
+                  * only subsequent PASS closes the physical shortage. */
+                 r->stage=SOP_DECLINED;
++                info("SOP_SITE RETURN job=%u request=%s node=%s",r->jid,r->nonce,n->name);
+                 info("SOP_ASYNC unverified_return job=%u request=%s node=%s",
+                      r->jid,r->nonce,n->name);
+             }
+@@ -630,6 +643,7 @@ static int _sop_intent(job_record_t *j,const char *msg)
+             if (!_can_depart(j,r->source)) return EINVAL;
+             /* Retire any inspection started before the native handoff. */
+             sop.inspection[r->source->index]=0;
++            sop.returning[r->source->index]=r;
+             _sop_set(r->source,SOP_IN_USE,r->jid,"return_pending");
+         }
+         r->stage=SOP_ACK;
+diff --git a/metastack/impact.inc b/metastack/impact.inc
+index 74b712f..f81bcee 100644
+--- a/metastack/impact.inc
++++ b/metastack/impact.inc
+@@ -52,7 +52,7 @@ static int _sop_impact(job_record_t *j, const char *msg)
+     sop_impact_t r;
+     sop_advisories_t a;
+     bool notify;
+-    char text[384], rate[96] = "";
++    char text[384], rate[96] = "", replay[96] = "";
+     if (j->restart_cnt || !_impact_parse(msg, &r))
+         return EINVAL;
+     /* A delivery by itself is visible to operations. Do not tell the owner
+@@ -91,6 +91,10 @@ static int _sop_impact(job_record_t *j, const char *msg)
+                  atoi(r.loss) / 100.0);
+     if (!strcmp(r.performance,"stable"))
+         snprintf(rate,sizeof(rate)," Throughput is within the normal range.");
++    if (strcmp(r.action,"reroute"))
++        snprintf(replay,sizeof(replay)," Loaded step %s. Some steps may be repeated.",r.basis);
++    if (!rate[0])
++        snprintf(rate,sizeof(rate)," Throughput has not yet been verified.");
+     if (!strcmp(r.result,"applied"))
+         snprintf(text,sizeof(text),"Training job %u switched network paths at step %s."
+                  " Training progress is being checked.",j->job_id,r.basis);
+@@ -99,7 +103,7 @@ static int _sop_impact(job_record_t *j, const char *msg)
+                  " Progress is unconfirmed. Operator review is needed.",j->job_id,what);
+     else
+         snprintf(text,sizeof(text),"Training job %u is running after %s. Progress confirmed at step %s."
+-                 "%s No user action is needed.",j->job_id,what,r.common,rate);
++                 "%s%s No user action is needed.",j->job_id,what,r.common,replay,rate);
+ 
+     /* Keep a readable result in the existing job query even when no client
+      * is attached. Never place user-supplied text in a notification. */
+@@ -107,11 +111,16 @@ static int _sop_impact(job_record_t *j, const char *msg)
+     _store_advisories(j,a.help,description);
+     xfree(description);
+     info("SOP_IMPACT job=%u record=%s", j->job_id, msg);
++    int route = 0;
+     if (notify) {
+         /* Slurm resolves the original job's existing interactive/batch route.
+          * Acceptance by the agent is not an acknowledgement by a person. */
+         int rc = srun_user_message(j, text);
++        route = rc;
+         info("SOP_IMPACT notify job=%u revision=%s rc=%d",j->job_id,r.revision,rc);
+     }
++    /* Preserve dispatch independently of accepting this revision. The site
++     * can retry a failed route without resending the training operation. */
++    info("SOP_SITE IMPACT job=%u notify=%d rc=%d record=%s",j->job_id,(int)notify,route,msg);
+     return SLURM_SUCCESS;
+ }
+diff --git a/adapters/metastack/operations.py b/adapters/metastack/operations.py
+index 046a6d8..a8fba1a 100644
+--- a/adapters/metastack/operations.py
++++ b/adapters/metastack/operations.py
+@@ -28,15 +28,24 @@ def read_assistance(site, scope):
+         return None
+     if not token.startswith("SOP3:HELP:"):
+         raise ValueError("unavailable operator record")
+-    run, generation, revision, stamp, ticket, state, reason, common, request = token[
+-        10:
+-    ].split("/")
+-    if (run, int(generation)) != (attempt, epoch) or state not in ("open", "withdrawn"):
++    return parse_help(job, token, scope)
++
++
++def parse_help(job, token, scope=None):
++    run, generation, revision, stamp, ticket, state, reason, common, request, *extra = (
++        token[10:].split("/")
++    )
++    if scope is not None and (job, run, int(generation)) != scope:
++        raise ValueError("recheck job generation")
++    if extra not in ([], ["advanced"], ["interrupted"]) or state not in (
++        "open",
++        "withdrawn",
++    ):
+         raise ValueError("recheck job generation")
+     return AssistanceUpdate(
+         job,
+         run,
+-        epoch,
++        int(generation),
+         int(revision),
+         int(stamp),
+         ticket,
+@@ -44,6 +53,7 @@ def read_assistance(site, scope):
+         reason,
+         None if common == "-" else int(common),
+         None if request == "-" else request,
++        extra[0] if extra else "unconfirmed",
+     )
+ 
+ 
+diff --git a/ccld_sop/impact.py b/ccld_sop/impact.py
+index 7a21bef..5576239 100644
+--- a/ccld_sop/impact.py
++++ b/ccld_sop/impact.py
+@@ -35,3 +35,4 @@ class AssistanceUpdate:
+     reason: str  # reuse the job's existing follow-up / HOLD reason
+     common: int | None
+     request: str | None  # link to the in-flight handoff when one exists
++    progress: str = "unconfirmed"  # optional on the original wire format

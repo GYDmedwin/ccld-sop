@@ -193,6 +193,53 @@ static bool _cover_move(const sop_req_t *r,node_record_t *n,unsigned ready,uint6
     return allow;
 }
 
+/* Resolve only waiting minima. Earlier requests win ties at the current
+ * parent partition tier. A higher tier cannot override a node binding. */
+static void _match_minimum(uint64_t now)
+{
+    for (int k=0;k<node_record_count;k++) {
+        node_record_t *n=node_record_table_ptr[k];
+        if (sop.health[k]!=SOP_READY || !_sop_idle(n)) continue;
+        sop_req_t *best=NULL;
+        unsigned tier=0;
+        for (unsigned i=0;i<sop.count;i++) {
+            sop_req_t *r=sop.queue+i;
+            if (!r->minimum || r->stage!=SOP_WAIT) continue;
+            job_record_t *j=find_job_record(r->jid);
+            if (!_can_back(j,n)) continue;
+            if (!best || _sop_tier(j)>tier) {
+                best=r;
+                tier=_sop_tier(j);
+            }
+        }
+        if (best) {
+            info("SOP_ASYNC minimum job=%u tier=%u node=%s",best->jid,tier,n->name);
+            _offer(best,n,now);
+        }
+    }
+}
+
+/* Multiple moves need not compete. Count only interchangeable, unbound
+ * public slots. If in doubt, keep the existing contested comparison. */
+static bool _moves_fit(sop_req_t **moves,unsigned count,unsigned ready)
+{
+    if (count<=1) return count==1;
+    if (ready<sop.guard+count) return false;
+    unsigned common=0;
+    for (int k=0;k<node_record_count;k++) {
+        node_record_t *n=node_record_table_ptr[k];
+        if (sop.health[k]!=SOP_READY || !_sop_idle(n) || _binding(n)) continue;
+        unsigned i=0,work;
+        for (;i<count;i++) {
+            job_record_t *j=find_job_record(moves[i]->jid);
+            if (!j || !j->part_ptr || !bit_test(j->part_ptr->node_bitmap,k)) break;
+        }
+        if (i==count && !_ordinary(n,&work,0) && _preserves_cover(n) &&
+            ++common==count) return true;
+    }
+    return false;
+}
+
 static void _joint_dispatch(uint64_t now)
 {
     unsigned ready=0;
@@ -221,6 +268,9 @@ static void _joint_dispatch(uint64_t now)
         if (protected_slot && (ready!=1 || !_gp_mode("adaptive") ||
             !sop.window_ms || sop.fixed || !pressure.count)) continue;
         if (sop.health[k]!=SOP_READY || !_sop_idle(n)) continue;
+        /* The final-unit ETA exception above has its own eligibility test.
+         * With nominal surplus, never spend a protected job's only option. */
+        if (public_slot && !protected_slot && !_preserves_cover(n)) continue;
         unsigned ordinary,best=0,tier=0,contenders=0;
         sop_req_t *choice=NULL,*candidates[SOP_LIMIT];
         job_record_t *b=_ordinary(n,&ordinary,loan && loan->spare!=n?loan->consent:0);
@@ -237,15 +287,19 @@ static void _joint_dispatch(uint64_t now)
             }
             candidates[contenders++]=r;
         }
-        bool solo=!b && contenders==1;
-        if (protected_slot && (!solo || !candidates[0]->typical_fast_us ||
+        bool fits=!b && _moves_fit(candidates,contenders,ready);
+        if (protected_slot && (!fits || contenders!=1 || !candidates[0]->typical_fast_us ||
             !_cover_move(candidates[0],n,ready,now))) continue;
+        if (contenders>1)
+            info("SOP_ASYNC moves node=%s requests=%u ready=%u guard=%u fit=%u",
+                 n->name,contenders,ready,sop.guard,(unsigned)fits);
         for (unsigned i=0;i<contenders;i++) {
             sop_req_t *r=candidates[i];
-            if (r->typical_fast_us) {
-                sop_finish_t cost=_sop_finish(r,now,solo);
-                info("SOP_ASYNC dual job=%u request=%s node=%s ms=%llu basis=%s stay_us=%llu move_us=%llu eligible=%u",
-                     r->jid,r->nonce,n->name,(unsigned long long)now,solo?"typical":"conservative",
+            if (r->typical_fast_us || fits) {
+                sop_finish_t cost=_sop_finish(r,now,fits && r->typical_fast_us);
+                if (r->typical_fast_us)
+                    info("SOP_ASYNC dual job=%u request=%s node=%s ms=%llu basis=%s stay_us=%llu move_us=%llu eligible=%u",
+                     r->jid,r->nonce,n->name,(unsigned long long)now,fits?"typical":"conservative",
                      (unsigned long long)cost.stay,(unsigned long long)cost.move,
                      (unsigned)(cost.move<cost.stay));
                 /* A priority tier only orders profitable moves. */
@@ -261,8 +315,8 @@ static void _joint_dispatch(uint64_t now)
             }
         }
         bool move_first;
-        if ((!best && !b) || (solo && choice && choice->typical_fast_us)) {
-            if (!solo || !choice || !_solo_finishes_earlier(choice,n,now)) continue;
+        if ((!best && !b) || (fits && choice && choice->typical_fast_us)) {
+            if (!fits || !choice || !_solo_finishes_earlier(choice,n,now)) continue;
             move_first=true;
         } else if (choice && b && tier!=_sop_tier(b))
             move_first=tier>_sop_tier(b);
@@ -312,7 +366,7 @@ static int _move(job_record_t *j,const char *msg,sop_req_t *r)
     if (sscanf(msg,"%15[^:]:%n",source,&end)!=1 || !end || strcmp(msg+end,j->nodes))
         return EINVAL;
     node_record_t *old=find_node_record(source);
-    if (!old || !bit_test(j->node_bitmap,old->index) || sop.health[old->index]!=SOP_NORMAL)
+    if (!_can_depart(j,old))
         return EINVAL;
     uint64_t now=_sop_now();
     if (r && !strcmp(nonce,r->nonce)) {

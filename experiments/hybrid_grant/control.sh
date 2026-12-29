@@ -18,7 +18,7 @@ finish() {
     trap - EXIT
     if [[ -d $t/result ]]; then cp -a "$t/result/." "$audit/" || rc=91; fi
     if [[ -s "$t/stack/isolated.hybrid/ctld.log" ]]; then
-        grep 'SOP_ASYNC' "$t/stack/isolated.hybrid/ctld.log" >"$audit/controller.log" || :
+        grep -E 'SOP_ASYNC|SOP_SITE ' "$t/stack/isolated.hybrid/ctld.log" >"$audit/controller.log" || :
     fi
     printf '%s\n' "$rc" >"$CCLD_BRIDGE/exit.tmp"
     mv "$CCLD_BRIDGE/exit.tmp" "$CCLD_BRIDGE/exit"

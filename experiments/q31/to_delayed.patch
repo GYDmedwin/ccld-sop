@@ -1,0 +1,660 @@
+diff --git a/adapters/cm.py b/adapters/cm.py
+index e30a040..8b613b5 100644
+--- a/adapters/cm.py
++++ b/adapters/cm.py
+@@ -16,7 +16,7 @@ from cluster_manager.config.global_config import (
+ )
+ from ccld_sop.policy import Action, Evidence, Plan, Resources, decide
+ from adapters.observation import TrainingReview
+-from adapters.runtime import RuntimeInbox
++from adapters.runtime import RuntimeInbox, DEVICE_KINDS
+ from adapters.impact import JobReports
+ from adapters.assistance import JobAssistance
+ from adapters.resources import recheck
+@@ -239,10 +239,7 @@ class Planner:
+         hosts = {item.get("host") for item in self.view.instances.values()}
+         for update in updates:
+             for observation in update.hardware:
+-                if observation.host not in hosts or observation.kind not in (
+-                    "port_down", "port_error", "device_missing", "device_fatal",
+-                    "gpu_ue", "memory_ue",
+-                ):
++                if observation.host not in hosts or observation.kind not in DEVICE_KINDS:
+                     continue
+                 self._review(observation.host, None, dict(
+                     kind=observation.kind, device=observation.device,
+@@ -262,7 +259,8 @@ class Planner:
+             excluded = frozenset(
+                 h
+                 for h, r in self.reviews.items()
+-                if not r.get("component") and r["status"] not in ("NORMAL", "local_check_failed")
++                if (not r.get("component") or h not in hosts)
++                and r["status"] not in ("NORMAL", "local_check_failed")
+             )
+             if excluded:
+                 self.resources = replace(
+diff --git a/adapters/inspection.py b/adapters/inspection.py
+index a7569ac..eb5e027 100644
+--- a/adapters/inspection.py
++++ b/adapters/inspection.py
+@@ -76,6 +76,19 @@ class JobCheck:
+                 and q.revision <= self.current.revision
+             ):
+                 return
++            if q.host and q.case.startswith("device-"):
++                # A historical finding is a site restriction on reuse. It is
++                # not evidence that this Job lost a worker or a whole node.
++                ticket = q.case[7:]
++                targets = s.port.restriction(q.host, ticket)
++                if not targets:
++                    return
++                if q.host not in p.reviews or p.reviews[q.host]["status"] == "NORMAL":
++                    p.reviews[q.host] = dict(
++                        ticket=ticket, component=True, status="inspect_on_return",
++                        targets=targets, finding=targets[0],
++                    )
++                p.refresh = p.dirty = True
+             self.current, self.before, self.last = q, facts.common_update, None
+         if not q.host or (self.last and self.last["progress"] != "unconfirmed"):
+             return
+diff --git a/adapters/metastack/__init__.py b/adapters/metastack/__init__.py
+index dc16dd8..ab6565f 100644
+--- a/adapters/metastack/__init__.py
++++ b/adapters/metastack/__init__.py
+@@ -39,6 +39,19 @@ class MetaStack:
+ 
+         return refer(self.channel, name, owned, ticket, finding)
+ 
++    def restriction(self, name, ticket):
++        """Only a live ticket on this job's allocation may trigger re-evaluation."""
++        from .health import _node, _read, _targets
++        ok, hosts = self.channel.cm.get_job_nodes(verbose=False)
++        if not ok or name not in hosts:
++            return None
++        self.channel.verify(hosts)
++        node = _node(self.channel.s, name)
++        status = _read(node, ticket)
++        if status and status[0] in ("CHECKING", "IN_USE", "VERIFIED"):
++            return _targets(node)
++        return None
++
+     def disposition(self, name, ticket):
+         from .health import disposition
+ 
+diff --git a/metastack/ccld_async.inc b/metastack/ccld_async.inc
+index 4295382..f47312d 100644
+--- a/metastack/ccld_async.inc
++++ b/metastack/ccld_async.inc
+@@ -133,27 +133,18 @@ static void _start_check(node_record_t *n)
+     sop.last_inspection=MAX(_sop_now(),sop.last_inspection+1);
+     sop.inspection[n->index]=sop.last_inspection;
+ }
+-static int _refer(job_record_t *j,const char *body)
++static int _attach_finding(node_record_t *n,uint32_t owner,const char *nonce,
++                           const char *hint,bool idle)
+ {
+-    char name[16],nonce[17];
+-    int used=0;
+-    if (!j->nodes || j->restart_cnt ||
+-        sscanf(body,"%16[0-9a-f]:%15[^:]:%n",nonce,name,&used)!=2 ||
+-        !used || strlen(nonce)!=16 || strncmp(body+used,j->nodes,strlen(j->nodes)))
+-        return EINVAL;
+-    const char *hint=body+used+strlen(j->nodes);
+     char kind[33],dev[49],stamp[21];
+     int end=0;
+     if (*hint && (sscanf(hint,"/%32[a-z_]/%48[a-zA-Z0-9_.:-]/%20[0-9]%n",
+                          kind,dev,stamp,&end)!=3 || !end || hint[end])) return EINVAL;
+-    node_record_t *n=find_node_record(name);
+-    if (!n || n->run_job_cnt!=1 || !bit_test(j->node_bitmap,n->index))
+-        return EINVAL;
+     int k=n->index;
+     sop_health_t h=sop.health[k];
+     bool managed=h==SOP_VERIFIED || h==SOP_IN_USE;
+     if (sop.referral[k][0]) {
+-        if (strcmp(nonce,sop.referral[k]) || sop.reviewer[k]!=j->job_id ||
++        if (strcmp(nonce,sop.referral[k]) || sop.reviewer[k]!=owner ||
+             (h!=SOP_CHECKING && !managed)) return EBUSY;
+         if (!*hint) return SLURM_SUCCESS;
+         /* One target per (kind,device). A new target retires the old round. */
+@@ -168,10 +159,11 @@ static int _refer(job_record_t *j,const char *body)
+             if (!at) break;
+         }
+     } else {
+-        if (h!=SOP_NORMAL && !managed) return EBUSY;
+-        memcpy(sop.referral[k],nonce,sizeof(nonce));
+-        sop.reviewer[k]=j->job_id;
+-        sop.return_to_pool[k]=managed;
++        if (h!=SOP_NORMAL && !managed && !(idle &&
++            (h==SOP_READY || h==SOP_SUSPECT || h==SOP_CHECKING))) return EBUSY;
++        memcpy(sop.referral[k],nonce,sizeof(sop.referral[k]));
++        sop.reviewer[k]=owner;
++        sop.return_to_pool[k]=managed || (idle && h!=SOP_NORMAL);
+     }
+     size_t offset=strlen(sop.finding[k]);
+     if (offset+strlen(hint)>=sizeof(sop.finding[k])) {
+@@ -179,9 +171,23 @@ static int _refer(job_record_t *j,const char *body)
+         strcpy(sop.finding[k],"/incomplete/-/0");
+     } else memcpy(sop.finding[k]+offset,hint,strlen(hint)+1);
+     if (!managed) _start_check(n);
+-    _sop_set(n,managed?h:SOP_CHECKING,managed?j->job_id:0,"owner_referral");
++    _sop_set(n,managed?h:SOP_CHECKING,managed?owner:0,"owner_referral");
+     return SLURM_SUCCESS;
+ }
++static int _refer(job_record_t *j,const char *body)
++{
++    char name[16],nonce[17];
++    int used=0;
++    if (!j->nodes || j->restart_cnt ||
++        sscanf(body,"%16[0-9a-f]:%15[^:]:%n",nonce,name,&used)!=2 ||
++        !used || strlen(nonce)!=16 || strncmp(body+used,j->nodes,strlen(j->nodes)))
++        return EINVAL;
++    const char *hint=body+used+strlen(j->nodes);
++    node_record_t *n=find_node_record(name);
++    if (!n || n->run_job_cnt!=1 || !bit_test(j->node_bitmap,n->index))
++        return EINVAL;
++    return _attach_finding(n,j->job_id,nonce,hint,false);
++}
+ /* An owned source may leave while an owner referral is pending.
+  * This predicate never admits a replacement or certifies a host. */
+ static bool _can_depart(job_record_t *j, node_record_t *n)
+@@ -525,6 +531,23 @@ extern int ccld_node_command(update_node_msg_t *msg)
+     h=sop.health[n->index];
+     for (int i=0;i<node_record_count;i++)
+         if (sop.health[i]!=SOP_NORMAL && (!sop.referral[i][0] || sop.return_to_pool[i])) enrolled++;
++    /* A site-only referral never accepts a former owner's Job RPC. Recheck
++     * the current owner or vacancy under the same lock as the node update. */
++    if (!strncmp(op,"LATE:",5)) {
++        unsigned origin,current;
++        char nonce[17];
++        int used=0;
++        if (sscanf(op+5,"%10u:%10u:%16[0-9a-f]%n",&origin,&current,nonce,&used)!=3 ||
++            !used || !origin || strlen(nonce)!=16 || op[5+used]!='/') return EINVAL;
++        if (current) {
++            job_record_t *j=find_job_record(current);
++            if (!j || !IS_JOB_RUNNING(j) || j->restart_cnt || !j->node_bitmap ||
++                n->run_job_cnt!=1 || !bit_test(j->node_bitmap,n->index)) return EBUSY;
++        } else if (!_sop_idle(n)) return EBUSY;
++        int rc=_attach_finding(n,current?current:origin,nonce,op+5+used,!current);
++        if (!rc) review_until[n->index]=0;
++        return rc;
++    }
+     if (!strncmp(op,"PRESSURE:",9)) return _pressure_report(op+9);
+     if (!strcmp(op,"PULSE") && (_rs_enabled() || _joint())) {
+         ccld_async_tick();
+diff --git a/adapters/metastack/incidents.py b/adapters/metastack/incidents.py
+index 0aef6cc..330ed12 100644
+--- a/adapters/metastack/incidents.py
++++ b/adapters/metastack/incidents.py
+@@ -739,6 +739,9 @@ class IncidentDesk:
+                     ticket = self.transfers.get(transfer, {}).get("ticket")
+                     if ticket:
+                         included.add(_key(job, ticket))
++        for rec in self.data.get("evidence", {}).values():
++            if rec.get("case") in related:
++                included.update(self._device_links(rec))
+         included.update(
+             k
+             for k, n in self.deliveries.items()
+@@ -750,6 +753,18 @@ class IncidentDesk:
+         }
+         return dict(closed=not any(pending.values()), pending=pending)
+ 
++    @staticmethod
++    def _device_pending(device):
++        return not device or not (
++            device["state"] in ("NORMAL", "READY")
++            and (device["drain"] == "0" or device.get("checked"))
++        )
++
++    @staticmethod
++    def _device_links(rec):
++        for key, f in rec["findings"].items():
++            yield f.get("linked",key)
++
+     def status(self, job):
+         """Summarize only obligations that actually arose, keeping their references."""
+         pending = dict(training=[], help=[], transfer=[], device=[], dispatch=[])
+@@ -787,11 +802,15 @@ class IncidentDesk:
+             if t["job"] == job and not self._settled(t):
+                 pending["transfer"].append(key)
+         for key, d in self.devices.items():
+-            if d["job"] == job and not (
+-                d["state"] in ("NORMAL", "READY")
+-                and (d["drain"] == "0" or d.get("checked"))
+-            ):
++            if d["job"] == job and self._device_pending(d):
+                 pending["device"].append(key)
++        for rec in self.data.get("evidence", {}).values():
++            if rec["scope"][0] != job:
++                continue
++            for key in self._device_links(rec):
++                d = self.devices.get(key)
++                if key not in pending["device"] and self._device_pending(d):
++                    pending["device"].append(key)
+         for key, n in self.deliveries.items():
+             if n["job"] == job and n["route"] == "pending":
+                 pending["dispatch"].append(key)
+diff --git a/adapters/metastack/late.py b/adapters/metastack/late.py
+new file mode 100644
+index 0000000..59135f1
+--- /dev/null
++++ b/adapters/metastack/late.py
+@@ -0,0 +1,192 @@
++"""Site-side continuation of a device referral after the reporting allocation ended."""
++
++from pathlib import Path
++import secrets
++import time
++from types import SimpleNamespace
++
++from adapters.job_link import members, read
++from ccld_sop.runtime import HardwareEvidence
++from adapters.runtime import RuntimeInbox, DEVICE_KINDS
++from .health import _finding, _node, _targets, _ticket, _read
++from .incidents import _key, _scope
++from .operations import SiteReview
++
++
++class LateEvidence:
++    """Register once while held. Reuse the old inbox only on a late signal."""
++
++    def __init__(self, desk, scope, root):
++        self.desk, self.scope, self.root = desk, tuple(scope), Path(root)
++        self.archive = desk.data.setdefault("evidence", {})
++        self.key = _key(*scope)
++        self.box = None
++
++    @property
++    def record(self):
++        saved = self.archive[self.key]
++        if saved["scope"] != list(self.scope) or saved["root"] != str(
++            self.root.resolve()
++        ):
++            raise ValueError("foreign execution")
++        return saved
++
++    def register(self, lookup):
++        hosts = members(self.scope, lookup)
++        if self.key in self.archive:
++            if self.record["hosts"] != hosts or "end" in self.record:
++                raise ValueError("retired or changed registration")
++            return
++        self.archive[self.key] = dict(
++            scope=list(self.scope),
++            root=str(self.root.resolve()),
++            hosts=hosts,
++            start=time.time_ns(),
++            findings={},
++        )
++        self.desk.save()
++
++    def seal(self, lookup, case):
++        """Last check before release. The old Job cannot extend this time bound."""
++        rec = self.record
++        end = time.time_ns()
++        if "end" in rec or _scope(self.desk.cases[case]) != self.scope:
++            raise ValueError("wrong operation")
++        if not set(rec["hosts"]) <= set(members(self.scope, lookup)):
++            raise ValueError("membership already changed")
++        rec.update(end=end, case=case)
++        self.desk.save()
++
++    def collect(self):
++        """An event replay may generate new IDs. Deduplicate at the device sample."""
++        rec = self.record
++        if "end" not in rec:
++            raise ValueError("unsealed execution")
++        if self.box is None:
++            self.box = RuntimeInbox(self.root, self.scope[0], local_hardware=False)
++        box = self.box
++        if (box.view.attempt, box.view.epoch) != self.scope[1:]:
++            raise ValueError("wrong runtime registration")
++        box.poll(SimpleNamespace(publish=box.receive))
++        changes = box.take_anomalies()
++        if box.view.unavailable or box.failed_streams:
++            raise ValueError("incomplete evidence")
++        observations = [item for update in changes for item in update.hardware]
++        # A formerly active Job may already have consumed a runtime event
++        # but failed to transfer it before the allocation changed.
++        status = read(self.root / "cm-status.json") or {}
++        if (status.get("attempt"), status.get("epoch")) == self.scope[1:]:
++            reviews = status.get("node_review", {}).get("referrals", {})
++            for host, review in reviews.items():
++                for finding in review.get("pending", []):
++                    observations.append(HardwareEvidence(host=host, **finding))
++        for item in observations:
++            if (
++                item.kind not in DEVICE_KINDS
++                or item.host not in rec["hosts"]
++                or not rec["start"]
++                <= (item.since_ns or item.observed_ns)
++                <= item.observed_ns
++                <= rec["end"]
++            ):
++                continue
++            observation = dict(
++                kind=item.kind, device=item.device, observed_ns=item.observed_ns
++            )
++            key = item.host + _finding(observation)
++            if key not in rec["findings"]:
++                rec["findings"][key] = dict(host=item.host, observation=observation)
++        self.desk.save()
++        return rec["findings"]
++
++    def route(self, site, jobs):
++        """On a signal, resolve the live owner from the desk's existing registrations."""
++        registered = {}
++        for scope, (directory, lookup) in jobs.items():
++            for host in members(scope, lookup):
++                if host in registered:
++                    raise ValueError("ambiguous current owner")
++                registered[host] = (scope, directory, lookup)
++        receipts = {}
++        for key, f in self.record["findings"].items():
++            receipts[key] = self.refer(site, key, holder=registered.get(f["host"]))
++        return receipts
++
++    def refer(self, site, key, *, holder=None):
++        """holder is the site's current (scope, directory, lookup), or None for idle."""
++        site.isolate()
++        rec = self.record
++        f = rec["findings"][key]
++        name = f["host"]
++        case = self.desk.cases[rec["case"]]
++        if not self.desk._ended(case):
++            transfer = self.desk.transfers.get(_key(self.scope[0], case["id"]), {})
++            if transfer.get("source") != name or not transfer.get("released"):
++                raise ValueError("missing release evidence")
++        if f.get("linked"):
++            return f["linked"]
++        origin = self.scope[0]
++        current = "0"
++        if holder:
++            scope, directory, lookup = holder
++            if tuple(scope) == self.scope or name not in members(scope, lookup):
++                raise ValueError("stale holder")
++            current = scope[0]
++        node = _node(site, name)
++        existing = _ticket(node)
++        if existing and _read(node, existing)[0] not in ("NORMAL", "READY"):
++            ticket = existing
++        else:
++            ticket = f.get("ticket") or secrets.token_hex(8)
++        f["ticket"] = ticket
++        self.desk.save()
++        hint = _finding(f["observation"])
++        site.run(
++            "scontrol",
++            "update",
++            "NodeName=" + name,
++            f"Comment=SOP2:LATE:{origin}:{current}:{ticket}" + hint,
++        )
++        node = _node(site, name)
++        if not _read(node, ticket) or not any(
++            r["device"] == (f["observation"]["device"] or "-")
++            and r["kind"] == f["observation"]["kind"]
++            for r in _targets(node)
++        ):
++            raise ValueError("missing targeted review")
++        if holder:
++            if name not in members(scope, lookup):
++                raise ValueError("membership changed during referral")
++            question = read(directory / "question.json")
++            if (
++                question
++                and question.get("host")
++                and question.get("case") != "device-" + ticket
++            ):
++                raise ValueError("outstanding site question")
++            f["holder"] = list(scope)
++            SiteReview("device-" + ticket).revise(1, {tuple(scope): (directory, name)})
++        owner = current if holder else origin
++        f["linked"] = _key(owner, ticket)
++        self.desk.save()
++        return f["linked"]
++
++    def feedback(self, key, jobs):
++        """Retire only the matching usage question. Device review stays open."""
++        f = self.record["findings"][key]
++        if f.get("answer"):
++            return f["answer"]
++        scope = tuple(f["holder"])
++        directory, lookup = jobs[scope]
++        review = SiteReview("device-" + f["ticket"])
++        review.revision = 1
++        review.targets = {scope: (directory, f["host"])}
++        fact = review.status(scope, lookup)
++        if fact["allocation"] == "held" and fact["progress"] in (
++            "advanced",
++            "interrupted",
++        ):
++            f["answer"] = fact
++            self.desk.save()
++            review.revise(2, {})
++        return fact
+diff --git a/adapters/metastack/reconcile.py b/adapters/metastack/reconcile.py
+index 62d523d..cdf601e 100644
+--- a/adapters/metastack/reconcile.py
++++ b/adapters/metastack/reconcile.py
+@@ -81,11 +81,33 @@ def reconcile_delivery(client, desk, scope, root, hosts):
+         or (not req.minimum and source not in req.retained)
+     ):
+         return "review"
+-    if (root / "hold.json").exists():
+-        return "review"
+     marker = read(root / f"handover-{key}.json")
+     decline = dict(action="withdraw" if req.minimum else "return", request=key)
+     active = _verified(rows, None if marker == decline else marker, req, target, source)
++    # A failed completion RPC can leave a real supervisor hold even though
++    # the new writers have resumed. Keep that hold on the retired execution.
++    # Only corroborated completion permits finishing the original transfer.
++    if (root / "hold.json").exists():
++        hold = read(root / "hold.json")
++        if (
++            not active
++            or not hold
++            or not (
++                hold["action"] == "HOLD"
++                and hold["reason"] == "unconfirmed_completion"
++                and (hold["job"], hold["attempt"], hold["epoch"]) == tuple(scope)
++                and hold["request"] == key
++                and hold.get("first")
++                and hold["first"]["request"] == key
++                and any(
++                    row["event"] == "resumed"
++                    and row.get("proof", {}).get("request") == key
++                    and row["proof"]["first"] == hold["first"]["step"]
++                    for row in rows
++                )
++            )
++        ):
++            return "review"
+     port = Shared(client, hosts, attempt, epoch)
+     ch = port.channel
+     ch.sent, ch.kept = key, list(req.retained)
+diff --git a/adapters/metastack/watch.py b/adapters/metastack/watch.py
+index 03ed52c..ef0855c 100644
+--- a/adapters/metastack/watch.py
++++ b/adapters/metastack/watch.py
+@@ -1,5 +1,6 @@
+ """Watch one registered execution only while its normal decision maker is absent."""
+ 
++import json
+ import secrets
+ import time
+ from types import SimpleNamespace
+@@ -104,6 +105,22 @@ class JobWatch:
+             ),
+         )
+ 
++    def _lost_receipts(self):
++        # A lagging site log is not evidence that no grant was made. Read
++        # the execution ledger only at takeover, before offering handback.
++        missing = set()
++        try:
++            with (self.root / "capacity.jsonl").open() as stream:
++                for line in stream:
++                    event = json.loads(line)
++                    if event["event"] == "delivery_lost":
++                        missing.add(_key(self.job, event["request"]))
++                    elif event["event"] == "cancel":
++                        missing.discard(_key(self.job, event["request"]))
++        except FileNotFoundError:
++            pass
++        return sorted(missing)
++
+     def _pending(self):
+         pending = self.desk.status(self.job)["pending"]
+         for kind in ("training", "help"):
+@@ -196,13 +213,25 @@ class JobWatch:
+             r["progress"] = self.observe(hosts)
+         except LINK_ERRORS:
+             hosts, r["progress"] = [], "unknown"
++        if "lost" not in r:
++            try:
++                r["lost"] = self._lost_receipts()
++            except LINK_ERRORS:
++                hosts = []
++                self._notice("verify_handoff")
+         self._notice("manager_unavailable")
+         if r["progress"] in ("interrupted", "stalled"):
+             self._notice(r["progress"])
+         pending = self._pending()
++        unreported = set(r.get("lost", ())) - self.desk.transfers.keys()
+         ready = (
+-            bool(hosts) and not pending.get("transfer") and r["outcome"] != "confirmed"
++            bool(hosts)
++            and not pending.get("transfer")
++            and not unreported
++            and r["outcome"] != "confirmed"
+         )
++        if unreported:
++            self._notice("verify_handoff")
+         if pending.get("transfer") and hosts:
+             with exclusive(self.root) as fenced:
+                 if fenced and reconcile:
+diff --git a/adapters/runtime.py b/adapters/runtime.py
+index 236d444..d6c2fe2 100644
+--- a/adapters/runtime.py
++++ b/adapters/runtime.py
+@@ -11,6 +11,11 @@ from adapters.hardware import HostProbe
+ from adapters.runtime_events import RuntimeEvents
+ 
+ 
++DEVICE_KINDS = frozenset((
++    "port_down", "port_error", "device_missing", "device_fatal", "gpu_ue", "memory_ue",
++))
++
++
+ class RuntimeInbox(BalancedInbox):
+     def __init__(self, root, job_name, *, local_hardware=True):
+         super().__init__(root, job_name)
+diff --git a/adapters/sharing.py b/adapters/sharing.py
+index e4809bc..24d9d51 100644
+--- a/adapters/sharing.py
++++ b/adapters/sharing.py
+@@ -3,6 +3,7 @@
+ from copy import deepcopy
+ from dataclasses import asdict
+ import secrets
++import subprocess
+ 
+ from ccld_sop.capacity import Request
+ from ccld_sop.opportunity import SharedCapacity, Work
+@@ -11,6 +12,9 @@ from .coordination import Coordination
+ from .checkpoints import claim, distinct
+ 
+ 
++_UNUSED = object()
++
++
+ class Sharing(Coordination):
+     def __init__(
+         self, planner, port: SharedCapacity, job_id, *, profile, budget_ms, dual=False
+@@ -21,7 +25,7 @@ class Sharing(Coordination):
+         self.grant = None
+         self.approval = None
+ 
+-    receiving = None
++    receiving = lost_reply = None
+     lookup = lookup_key = None
+     elastic_return = None
+ 
+@@ -57,6 +61,16 @@ class Sharing(Coordination):
+         b = benefit or {}
+         return (b.get("window") or [None])[-1], b.get("from_step"), b.get("verdict")
+ 
++    def _read_original(self, request, lost):
++        receipt = self.port.lookup_delivery(request)
++        if receipt is None and lost:
++            # A missing reply can also hide a declined grant. Verify the
++            # original retained set before retiring the request locally.
++            confirm = getattr(self.port, "confirm_unused", None)
++            if confirm and confirm(request.request_id, request.retained) is True:
++                return _UNUSED
++        return receipt
++
+     def _check_delivery(self, benefit):
+         # Reuse the events that normally refresh or withdraw a bid. Never
+         # repeat the claim, renew the lease or poll once per training step.
+@@ -67,7 +81,7 @@ class Sharing(Coordination):
+             and getattr(self.port, "supports_delivery_lookup", False) is True
+         ):
+             self.lookup_key = key
+-            self.lookup = self.queue.submit(self.port.lookup_delivery, self.move)
++            self.lookup = self.queue.submit(self._read_original, self.move, self.lost_reply is not None)
+ 
+     def poll(self):
+         if self.hold or self.activated:
+@@ -81,7 +95,7 @@ class Sharing(Coordination):
+                 lookup, self.lookup = self.lookup, None
+                 try:
+                     receipt = lookup.result()
+-                except (RuntimeError, OSError, ValueError, KeyError) as exc:
++                except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                     # An unavailable second read does not cancel a live claim.
+                     self.record(
+                         "lookup_failed",
+@@ -90,6 +104,11 @@ class Sharing(Coordination):
+                     )
+                 else:
+                     if receipt is not None:
++                        if self.lost_reply is not None and receipt is _UNUSED:
++                            self.record("cancel", request=self.move.request_id, reason="verified_unused")
++                            self.receiving = self.lost_reply = None
++                            self.move = self.stage = self.source = self.priced = None
++                            return
+                         if (
+                             not isinstance(receipt, dict)
+                             or receipt.get("status") != "DELIVERED"
+@@ -97,8 +116,20 @@ class Sharing(Coordination):
+                             raise ValueError("unverified lookup")
+                         self._receive(receipt, checked=True)
+                         return
+-            if self.receiving.done():
+-                receipt = self.receiving.result()
++            if self.receiving.done() and self.receiving is not self.lost_reply:
++                try:
++                    receipt = self.receiving.result()
++                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
++                    if getattr(self.port, "supports_delivery_lookup", False) is not True:
++                        raise
++                    # The RPC may already have committed. Keep the same claim
++                    # outstanding and use the normal read-only evidence path.
++                    self.lost_reply = self.receiving
++                    self.record("delivery_lost", request=self.move.request_id,
++                                error=type(exc).__name__)
++                    if self.lookup is None:
++                        self.lookup = self.queue.submit(self._read_original, self.move, self.lost_reply is not None)
++                    return
+                 self._receive(receipt)
+             return
+         if not self.grant:
+@@ -115,6 +146,7 @@ class Sharing(Coordination):
+         if self.lookup is not None:
+             self.lookup.cancel()
+             self.lookup = None
++        self.lost_reply = None
+         if receipt.get("status") == "NO_CAPACITY":
+             self.receiving = None
+             self.cancel("offer_expired")

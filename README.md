@@ -1,8 +1,8 @@
 # CCL-D SOP
 
-CCL-D SOP is a prototype for coordinating reliability operations across three layers of distributed training. The **runtime** gathers evidence about an incident. The **job** decides whether training can continue and where it can safely restart. The **cluster** manages shared nodes, coordinates health checks, and handles requests for operator assistance.
+CCL-D SOP is a prototype for coordinating reliability operations across three layers of distributed training. The **runtime** gathers evidence and executes approved actions. The **job** chooses whether to reroute communication in place, continue training or restart. The **cluster** manages shared nodes, coordinates health checks, and handles requests for operator assistance.
 
-A training process can exit while its host remains healthy. If the original nodes pass a health check, the job can restart on them from a usable checkpoint. If a node is unavailable, the job must obtain a replacement from the cluster. **Process exit, node availability, and resumed training each require separate evidence.**
+A training process can exit while its host remains healthy. If the original devices remain available, the job can restart on them from a usable checkpoint. After a device loss, the job can check whether a smaller group can resume training. Adding a node requires a grant from the cluster. **Process exit, device availability, and resumed training each require separate evidence.**
 
 ## Quick start
 
@@ -58,11 +58,34 @@ REPLACE 24 ('node-a', 'node-c')
 
 | Layer | Responsibility | Code |
 | --- | --- | --- |
-| Runtime | Report the symptom, associated ranks, communication group, training step, and any relevant hardware observations. An event ID and version link updates even when the root cause is unknown. | [Event schema](ccld_sop/runtime.py) · [Event collection](adapters/runtime_events.py) · [Hardware probes](adapters/hardware.py) |
-| Job | Choose an action using progress confirmed across ranks, usable checkpoints, and node health checks. If training continues at reduced throughput, reassess the benefit of replacing a node as the job progresses. | [Decision policy](ccld_sop/policy.py) · [Benefit estimates](ccld_sop/benefit.py) · [Execution and confirmation](adapters/coordination.py) |
-| Cluster | Distinguish action reports, requests for operator assistance, and resource requests. Scope grants to a job, execution attempt, and membership epoch. Track returned nodes and their health checks. | [Action and assistance messages](ccld_sop/impact.py) · [Resource interface](ccld_sop/capacity.py) · [Controller extension](adapters/metastack/controller/) |
+| Runtime | Report symptoms, group membership, training progress and relevant device observations. Check a command against the current execution, run it and return evidence of delivery or a completed update. | [Event schema](ccld_sop/runtime.py) · [Event collection](adapters/runtime_events.py) · [Hardware probes](adapters/hardware.py) |
+| Job | Assess progress across ranks, select a viable layout and checkpoint, and authorize local actions. Revise pending requests as training advances. | [Decision policy](ccld_sop/policy.py) · [Benefit estimates](ccld_sop/benefit.py) · [Coordination](adapters/coordination.py) |
+| Cluster | Check capacity and permissions across jobs. Confirm ownership, inspect returned nodes, and notify users and operators about outstanding work. | [Resource interface](ccld_sop/capacity.py) · [Controller](adapters/metastack/controller/) · [Incident tracking](adapters/metastack/incidents.py) |
 
-The job can act within its existing allocation and report the action separately from subsequent training progress. It must obtain a grant before using an additional node. A grant confirms permission to use the node. Only fresh progress from the training ranks confirms that training has resumed.
+### From an observation to a verified outcome
+
+1. **Act locally when possible.** The job can issue a command within its allocation and report the intervention to the cluster. The runtime checks the scope of the command. The job verifies delivery and subsequent progress.
+2. **Recheck requests while training continues.** A job that can keep working can revise or withdraw an optional request. The cluster considers [which jobs can actually use the remaining nodes](experiments/convergence/README.md). On delivery, the job checks its latest progress and usable checkpoint before it activates or returns the node.
+3. **Track progress across worker changes.** A shared update confirms that training resumed. The job tracks [when replay ends and new work begins](experiments/elastic_mega/README.md#verifying-progress-after-an-intervention) separately from its throughput assessment.
+4. **Keep outstanding work visible.** The cluster tracks [device inspections](experiments/c2/README.md) and [notifications](experiments/c3/README.md) even after the reporting job exits. It associates [late observations](experiments/late_evidence/README.md) with the previous allocation and checks current ownership before acting.
+
+If the job manager becomes unreachable, the [site monitor](experiments/job_watch/README.md) checks independent progress records and reconciles outstanding grants. Missing evidence leaves the outcome unknown. When the manager returns, it checks current progress and ownership before it [resumes decision making](experiments/cj/README.md).
+
+## Communication and checkpoint examples
+
+In the [in-place communication experiment](experiments/job_gate/README.md), a transport error triggers a single request to the [job planner](ccld_sop/reroute.py). The planner checks whether both endpoints can switch and whether the job already has a handoff in progress. The runtime executes only the approved changes. The job checks delivery on the new paths and confirms progress across ranks.
+
+During an [interrupted gradient transfer](experiments/job_gate/INFLIGHT.md), the receiving progress thread asks the job to replay from the first missing sequence. Both endpoints verify the same command. This exchange can run while the training thread is blocked in a collective.
+
+During in-flight replay, one background worker reads device counters. The job remains the only decision maker and matches later evidence to the original incident. The [timing comparison](experiments/job_gate/INFLIGHT.md#keeping-urgent-decisions-responsive) covers both natural request arrivals and controlled overlap with routine observations.
+
+The [in-flight replay path](experiments/job_gate/INFLIGHT.md#handling-replay-while-a-job-observation-is-running) also checks for one pending request after a complete batch of Job events. It refreshes transport cursors before deciding and continues normal evaluation and publication after the response.
+
+The optional [receiver trace](experiments/job_gate/INFLIGHT.md#timing-the-grant-at-the-receiver) separates the Job reply, socket reads and per-path checks. It can audit a single accepted replay or compare serial checks with two temporary helpers. Serial checks remain the default.
+
+With [elastic checkpoint recovery](experiments/job_cycle/ELASTIC.md), the job selects a supported partition that fits its remaining devices. The runtime restores the selected shards. The job checks the restored model, optimizer state, sample cursor and a shared update before declaring training resumed.
+
+The [Megatron-Core integration](experiments/elastic_mega/README.md) reconnects the job to a dense GPT workload. It can merge contiguous tensor-parallel shards and change data parallelism while keeping the pipeline depth and global batch fixed. Its verifier checks per-rank state digests, sample positions and group membership.
 
 ## Offline tests
 
@@ -73,6 +96,7 @@ python3.12 -m venv .venv
 . .venv/bin/activate
 python -m pip install pytest==8.3.5
 python -B -m pytest -q -p no:cacheprovider \
+  tests/test_elastic.py tests/test_megatron_elastic.py \
   tests/test_priority_controller.py tests/test_cover_ctld.py \
   tests/test_dual_ctld.py tests/test_solo.py \
   tests/test_direct_price.py tests/test_direct_retry.py \
@@ -81,7 +105,7 @@ python -B -m pytest -q -p no:cacheprovider \
 
 ## Integration requirements
 
-The two test suites above run independently of the upstream source trees, training data, logs, and replay archives. The repository omits those inputs, so running the full test suite requires additional setup.
+The quick start and offline tests run without upstream source trees, training data or replay archives. The full integration suite requires external inputs. This repository includes the adapters, test harnesses and setup instructions. It excludes site configuration, training traces and result archives.
 
 ### Job manager
 

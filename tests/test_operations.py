@@ -612,3 +612,41 @@ def test_slot_capacity(tmp_path):
             s.bind_checkpoint(Mock(), Mock())
     finally:
         s.close()
+
+
+@pytest.mark.parametrize(
+    "kind", ["port_error", "device_fatal", "wc_error", "port_active"]
+)
+def test_runtime_refers_device_without_disabling_its_host(task, tmp_path, kind):
+    from tests.test_runtime import rdma_event
+
+    update(task, 1)
+    p = task.ctx.sop_planner
+    cap = p.capacity = Mock(approval=None, need=None, hold=None)
+    cap.port.device_reviews = True
+    cap.evaluate.return_value = None
+    cap.port.refer.return_value = "CHECKING"
+    cap.port.disposition.return_value = "CHECKING"
+    tick(task)
+    event = rdma_event(event=kind)
+    for _ in range(2):
+        append(tmp_path / "rdma-1.jsonl", event)
+        assert tick(task)[0]["action"] == "CONTINUE"
+    if kind in ("wc_error", "port_active"):
+        assert not p.reviews and not cap.port.refer.called
+        return
+    entry = p.reviews["b"]
+    cap.port.refer.assert_called_once_with(
+        "b",
+        frozenset(("a", "b", "c")),
+        entry["ticket"],
+        dict(kind=kind, device="shca_0:1", observed_ns=event["observed_ns"]),
+    )
+    p.refresh = True
+    assert "b" in p.probe(("a", "b"), 0, "test").ready
+    # An independent whole-host failure still takes precedence.
+    task.slurm_mgr.passed.remove("b")
+    task.slurm_mgr.failed.add("b")
+    p.refresh = True
+    assert "b" in p.probe(("a", "b"), 1, "test").unavailable
+    assert not entry.get("component") and cap.port.refer.call_count == 1

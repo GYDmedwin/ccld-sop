@@ -63,6 +63,13 @@ static void worker_cycle(void)
             assert(!nodes[k].run_job_cnt && sop.health[k]==SOP_SUSPECT);
             command(k,"SOP2:CHECK");
             command(k,"SOP2:PASS");
+        } else if (!strcmp(msg,"drain2")) {
+            nodes[1].drain=1;
+        } else if (!strcmp(msg,"undrain2")) {
+            nodes[1].drain=0;
+        } else if (!strcmp(msg,"reuse2")) {
+            job_desc_msg_t spec={.name="check",.req_nodes="v0002",.min_nodes=1};
+            if (!_sop_admit(&spec)) rc=EINVAL;
         } else if (!strncmp(msg,"node2 ",6)) {
             rc=node_cmd(1,msg+6);
         } else if (strcmp(msg,"read")) rc=_sop_intent(j,msg);

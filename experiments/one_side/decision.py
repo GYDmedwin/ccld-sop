@@ -19,7 +19,7 @@ def decide_at_gate(root, health):
     assert grant.read_text().strip() == hosts[2]
     site = Step(hosts)
     m = manager(root, site)
-    m.ctx.sop_inbox._transport_health = BoundaryHealth()
+    m.ctx.sop_inbox._transport_health = BoundaryHealth.from_command(m.ctx.sop_planner)
     ckpt = m.ctx.sop_inbox.view.checkpoint
     assert len(list((ckpt / "iter_0000089").glob("*.pt"))) == 8
     m.event_bus.publish(

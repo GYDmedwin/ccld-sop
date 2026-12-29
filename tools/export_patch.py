@@ -11,6 +11,9 @@ files = (
     "runtime/sop_cli.py",
     "runtime/sop.py",
     "runtime/transport_health.py",
+    "node_management/recovery_channel.py",
+    "runtime/rail_health.py",
+    "launcher/fault_detection.py",
 )
 
 

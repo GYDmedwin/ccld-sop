@@ -14,10 +14,14 @@ class JobAssistance(JobOutbox):
     def send(self, row):
         self.port.report_assistance(row)
 
-    def request(self, reason, common, request=None):
+    def request(self, reason, common, request=None, progress="unconfirmed"):
         old = self.last
         active = old and old.state == "open"
-        if active and (old.reason, old.request) == (reason, request):
+        if active and (old.reason, old.request, old.progress) == (
+            reason,
+            request,
+            progress,
+        ):
             return
         self._publish(
             ticket=old.ticket if active else secrets.token_hex(8),
@@ -25,20 +29,43 @@ class JobAssistance(JobOutbox):
             reason=reason,
             common=common,
             request=request,
+            progress=progress,
         )
 
-    def handoff(self, hold, common):
+    def handoff(self, hold, common, progress="unconfirmed"):
         # Keep the execution policy's old HOLD reason. A matching controller
         # receipt can tell the site exactly which deadline or lease ended.
         reason = hold["reason"]
         if reason == "capacity_exhausted" and hold.get("site_reason"):
             reason = "capacity_" + hold["site_reason"]
-        self.request(reason, common, hold["request"])
+        # A handoff acknowledgement can be missing after verified resumption.
+        first = hold.get("first")
+        if (
+            isinstance(first, dict)
+            and first.get("request") == hold["request"]
+            and type(first.get("step")) is int
+            and first["step"] > 0
+        ):
+            progress = "advanced"
+            common = first["step"]
+        self.request(reason, common, hold["request"], progress)
+
+    def withdraw(self, common):
+        self._publish(
+            ticket=self.last.ticket,
+            state="withdrawn",
+            reason=self.last.reason,
+            common=common,
+            request=None,
+        )
 
     def evaluate(self, plan, facts, follow_up, overdue, session):
         self.poll()
+        progress = (
+            "interrupted" if facts.interrupted and not facts.conflict else "unconfirmed"
+        )
         if session.hold:
-            self.handoff(session.hold, facts.common_update)
+            self.handoff(session.hold, facts.common_update, progress)
             return
         # The ordinary scheduler queue and an in-flight delivery already have
         # an owner. A local observation gap can be transient during startup.
@@ -57,15 +84,11 @@ class JobAssistance(JobOutbox):
                     in ("reconcile_allocation", "missing_checkpoint_executor")
                 )
             ):
-                self.request(follow_up["reason"], facts.common_update)
+                self.request(
+                    follow_up["reason"], facts.common_update, progress=progress
+                )
             return
         # Only the job's request ends here. An inspection, a change of ownership
         # or a HOLD cannot be resolved by an ordinary progress message.
         if self.last and self.last.state == "open" and not self.last.request:
-            self._publish(
-                ticket=self.last.ticket,
-                state="withdrawn",
-                reason=self.last.reason,
-                common=facts.common_update,
-                request=None,
-            )
+            self.withdraw(facts.common_update)

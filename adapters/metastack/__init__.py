@@ -32,10 +32,25 @@ class MetaStack:
             "scontrol", "update", "JobId=" + req.job_id, "Comment=" + msg
         )
 
-    def refer(self, name, owned, ticket):
+    device_reviews = True
+
+    def refer(self, name, owned, ticket, finding=None):
         from .health import refer
 
-        return refer(self.channel, name, owned, ticket)
+        return refer(self.channel, name, owned, ticket, finding)
+
+    def restriction(self, name, ticket):
+        """Only a live ticket on this job's allocation may trigger re-evaluation."""
+        from .health import _node, _read, _targets
+        ok, hosts = self.channel.cm.get_job_nodes(verbose=False)
+        if not ok or name not in hosts:
+            return None
+        self.channel.verify(hosts)
+        node = _node(self.channel.s, name)
+        status = _read(node, ticket)
+        if status and status[0] in ("CHECKING", "IN_USE", "VERIFIED"):
+            return _targets(node)
+        return None
 
     def disposition(self, name, ticket):
         from .health import disposition
@@ -133,6 +148,20 @@ class MetaStack:
             raise RuntimeError("withdrawal not confirmed")
         ch.sent = self.submitted = None
 
+    def confirm_unused(self, request, retained):
+        """Re-read the original reply without claiming a grant or cancelling."""
+        ch = self.channel
+        if ch.sent not in (None, request) or (
+            self.submitted and self.submitted[0].request_id != request
+        ):
+            return False
+        reply = ch.s.run("squeue", "-h", "-j", self.scope[0], "-o", "%k").split(":")
+        if len(reply) != 3 or reply[:2] != ["NO_CAPACITY", request]:
+            return False
+        ch.verify(retained)
+        ch.sent = self.submitted = None
+        return True
+
     def reconcile(self, request, allocation):
         """Read the original allocation without issuing another claim."""
         if (request.job_id, request.attempt, request.epoch) != self.scope:
@@ -180,6 +209,7 @@ class MetaStack:
                 row.loss_bp,
                 row.rail,
                 row.check,
+                *((row.high_water, row.previous) if row.high_water is not None else ()),
             ),
         )
 
@@ -193,5 +223,6 @@ class MetaStack:
                 row.reason,
                 row.common,
                 row.request,
+                *((row.progress,) if row.progress != "unconfirmed" else ()),
             ),
         )

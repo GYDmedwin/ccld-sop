@@ -11,6 +11,11 @@ from adapters.hardware import HostProbe
 from adapters.runtime_events import RuntimeEvents
 
 
+DEVICE_KINDS = frozenset((
+    "port_down", "port_error", "device_missing", "device_fatal", "gpu_ue", "memory_ue",
+))
+
+
 class RuntimeInbox(BalancedInbox):
     def __init__(self, root, job_name, *, local_hardware=True):
         super().__init__(root, job_name)

@@ -1,8 +1,11 @@
-"""Fixed-layout checkpoint restart. The scheduler owns hosts, the CM owns ranks."""
+"""Checkpoint restart. The scheduler owns hosts, the job owns partitions."""
 
+from copy import deepcopy
 from dataclasses import dataclass
 import json
 import os
+
+from ccld_sop.elastic import select
 
 
 def distinct(hosts):
@@ -64,15 +67,27 @@ class Layout:
             raise ValueError("not a whole-host substitution")
 
 
+@dataclass(frozen=True)
+class FencedGroup:
+    """Optional effective cursor from the same barrier that fenced the writers."""
+
+    instances: tuple
+    step: int
+    samples: int
+    batch: int
+
+
 class CheckpointRestart:
     """Site callbacks must stop all old writers and return fresh supervised evidence.
 
     retire(activation) returns the joined/fenced instance IDs, including prior
-    exits. launch(activation) returns (request_id, new DecisionInbox, optional
+    exits, or a FencedGroup for fixed-work training. launch(activation) returns (request_id, new DecisionInbox, optional
     rank->digest map). Neither callback may allocate or release nodes.
+    elastic(binding, directory, step) is an optional read-only Snapshot
+    provider. A changed layout requires a restored-state digest per rank.
     """
 
-    def __init__(self, planner, retire, launch):
+    def __init__(self, planner, retire, launch, *, elastic=None):
         self.planner = planner
         self.layout = Layout.read(planner.view)
         if not planner.view.steps or not callable(retire) or not callable(launch):
@@ -81,12 +96,36 @@ class CheckpointRestart:
         if type(slots) is int and any(int(d) >= slots for d in self.layout.devices):
             raise ValueError("device outside host allocation")
         self.retire, self.launch = retire, launch
+        if elastic is not None and not callable(elastic):
+            raise ValueError("missing partition reader")
+        self.elastic = elastic
+
+    def partition(self, step):
+        """An optional backend reads the live device mask and checkpoint index."""
+        p = self.planner
+        binding = dict(p.inbox.binding)
+        evidence = self.elastic(dict(binding), p.view.checkpoint, step)
+        return select(
+            evidence,
+            binding=binding,
+            step=step,
+            common=p.view.steps.common,
+            samples=p.view.steps.samples,
+            original=tuple(zip(self.layout.hosts, self.layout.devices)),
+            resources=p.resources,
+        )
 
     def run(self, activation, request, allocation):
         p, old = self.planner, self.layout
         hosts = tuple(activation["hosts"])
         allocation = tuple(allocation)
-        old.check_target(hosts)
+        partition = activation.get("partition")
+        devices, groups = old.devices, old.groups
+        if partition is None:
+            old.check_target(hosts)
+        else:
+            devices = tuple(partition["devices"])
+            groups = frozenset((a, tuple(rs)) for a, rs in partition["groups"])
         step = activation["checkpoint"]
         if (
             Layout.read(p.view) != old
@@ -97,25 +136,47 @@ class CheckpointRestart:
             or not set(hosts) <= set(allocation)
         ):
             raise ValueError("obsolete restart basis")
+        # A newly unavailable device also invalidates a same-host restart.
+        grow = getattr(p.capacity, "elastic_return", None) if partition else None
+        check_devices = bool(grow) or (self.elastic is not None and (
+            partition is not None or hosts == old.hosts
+        ))
+
+        def verify():
+            if grow:
+                if request is not p.capacity.move or not p.capacity.grant:
+                    raise ValueError("missing replacement grant")
+                return grow.partition(p, p.capacity.grant["new_host"], step)
+            return self.partition(step)
+
+        expected = verify() if check_devices else None
+        if (expected[:2] if expected else None) != (
+            (hosts, partition) if partition is not None else None
+        ):
+            raise ValueError("obsolete elastic partition")
         action = dict(
             activation,
             hosts=list(hosts),
-            devices=list(old.devices),
+            devices=list(devices),
             checkpoint_dir=str(p.view.checkpoint),
         )
         # An absent old worker still needs a positive fencing or exit witness.
+        operation = "restart" if hosts == old.hosts else "replace"
         p.capacity.started(
-            "restart" if hosts == old.hosts else "replace", activation["request"], step
+            "shrink" if partition and not grow else operation, activation["request"], step
         )
         stopping = dict(
             action,
             old_epoch=p.view.epoch,
             old_instances=list(old.instances),
-            hosts=list(hosts),
+            hosts=list(old.hosts if partition else hosts),
             devices=list(old.devices),
         )
-        stopped = tuple(self.retire(stopping))
-        if sorted(stopped) != sorted(old.instances):
+        # A shorter target cannot identify the writers in the old group.
+        stopping.pop("partition", None)
+        stopped = self.retire(deepcopy(stopping))
+        cursor = stopped if isinstance(stopped, FencedGroup) else None
+        if sorted(cursor.instances if cursor else stopped) != sorted(old.instances):
             raise ValueError("unfenced old group")
         # Fencing can take seconds. The earlier check cannot authorize a launch
         # on a changed allocation or with a checkpoint removed in the meantime.
@@ -124,7 +185,13 @@ class CheckpointRestart:
 
         if not checkpoint_files(p.view.checkpoint / f"iter_{step:07d}"):
             raise ValueError("checkpoint disappeared during retirement")
-        token, inbox, digests = self.launch(action)
+        if check_devices and (
+            p.inbox.binding != dict(attempt=request.attempt, epoch=request.epoch)
+            or p.view.candidate() != step
+            or verify() != expected
+        ):
+            raise ValueError("partition changed during retirement")
+        token, inbox, digests = self.launch(deepcopy(action))
         view = inbox.view
         layout = Layout.read(view)
         steps = view.steps
@@ -136,8 +203,8 @@ class CheckpointRestart:
             or view.epoch != activation["epoch"]
             or view.checkpoint != p.view.checkpoint
             or layout.hosts != hosts
-            or layout.devices != old.devices
-            or layout.groups != old.groups
+            or layout.devices != devices
+            or layout.groups != groups
             or set(old.instances) & set(layout.instances)
             or view.exits
             or view.unavailable
@@ -149,14 +216,36 @@ class CheckpointRestart:
             or steps.first_after_load <= step
         ):
             raise ValueError("unverified restart")
+        if partition is not None:
+            # The start cursor and global batch are invariant across reshards.
+            samples = (
+                partition["consumed_samples"]
+                + (steps.common - step) * partition["global_batch"]
+            )
+            if steps.samples != samples or digests != dict(enumerate(expected[2])):
+                raise ValueError("unverified elastic state or training cursor")
         if digests is not None:
             if set(digests) != set(range(view.world)):
                 raise ValueError("incomplete shard proofs")
-            for axis, members in old.groups:
+            for axis, members in groups:
                 if axis == "DP":
                     values = {digests[i] for i in members}
                     if len(values) != 1 or not all(values):
                         raise ValueError("inconsistent replica shard")
+        # The new inbox has proved the exact handoff. It can now feed progress
+        # to the original operation, without inheriting any capacity authority.
+        if (
+            cursor and getattr(p, "reports", None)
+            and type(cursor.batch) is int and cursor.batch > 0
+            and steps.samples == steps.common * cursor.batch
+            and (not partition or partition["global_batch"] == cursor.batch)
+        ):
+            owner = getattr(p.inbox, "impact_owner", None)
+            p.reports.stopped(
+                token, cursor.step, cursor.samples, cursor.batch,
+                previous=owner.last if owner else None,
+            )
+            inbox.impact_owner = p.reports
         return dict(
             request=token,
             epoch=view.epoch,

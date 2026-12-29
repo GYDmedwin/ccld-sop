@@ -190,3 +190,59 @@ class HostProbe:
         folder.mkdir(exist_ok=True)
         with (folder / (instance + ".jsonl")).open("a") as out:
             print(json.dumps(row, separators=(",", ":")), file=out)
+
+
+class ProbeWorker:
+    """One owner for blocking device reads. The job thread owns incident state."""
+
+    def __init__(self, probe):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.probe = probe
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hardware")
+        self.future = None
+        self.active = {}
+        self.pending = {}
+
+    def request(self, key, stamp):
+        if self.active.get(key) != stamp:
+            self.pending[key] = stamp
+
+    def _read_batch(self, exception):
+        self.probe.begin_batch()
+        if exception:
+            return self.probe.sample()
+
+    def submit(self, events):
+        # Coalesce heartbeats while a device is slow. At most one in-flight
+        # batch plus one set of incident keys, never a backlog of timer events.
+        if self.future is None:
+            self.active = {k: t for k, t in self.pending.items() if k in events.items}
+            self.pending.clear()
+            self.future = self.pool.submit(self._read_batch, bool(self.active))
+
+    def collect(self, events, *, drain=False):
+        if self.future is None or (not drain and not self.future.done()):
+            return
+        try:
+            sample = self.future.result()
+        except Exception:
+            # A failed hardware read cannot establish device health.
+            events.gaps.add("hardware_stream")
+        else:
+            if sample is not None:
+                for key, stamp in self.active.items():
+                    row = events.items.get(key)
+                    if row and row.get("rdma", {}).get("observed_ns", 0) == stamp:
+                        events._attach(key, sample)
+        self.active.clear()
+        self.future = None
+
+    def close(self, events):
+        try:
+            self.collect(events, drain=True)
+            if self.pending:
+                self.submit(events)
+                self.collect(events, drain=True)
+        finally:
+            self.pool.shutdown()

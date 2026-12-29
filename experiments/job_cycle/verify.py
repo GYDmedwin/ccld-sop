@@ -138,6 +138,8 @@ def check_reports(initial, site, actions, help_rows):
                 )
             else:
                 keys += ("ticket", "state", "reason", "common", "request")
+                if row.get("progress", "unconfirmed") != "unconfirmed":
+                    keys += ("progress",)
             assert body.split("/") == [
                 str(row[k]) if row[k] is not None else "-" for k in keys
             ]

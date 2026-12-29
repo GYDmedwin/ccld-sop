@@ -29,6 +29,7 @@ static bool _private(standby_t *p,job_record_t *j)
     return n && !p->retired && !p->consent && !p->taken[0] && !p->local && !j->restart_cnt &&
         j->nodes && !strcmp(j->nodes,p->membership) && j->node_bitmap &&
         bit_test(j->node_bitmap,n->index) && sop.health[n->index]==SOP_IN_USE &&
+        !sop.referral[n->index][0] &&
         n->run_job_cnt==1 && !IS_NODE_DRAIN(n) && !IS_NODE_DOWN(n) &&
         !IS_NODE_COMPLETING(n);
 }
@@ -140,6 +141,35 @@ static int _register_owner(job_record_t *j,const char *body,bool renew)
 /* No match if physical cover is absent or a hard request is waiting.
  * An unclaimed YIELD never removes the owner's right of local use. */
 static bool _public_unit(node_record_t *);
+/* Use the same partition and authorization checks as a real minimum.
+ * Count alternatives only up to the existing guard, never forecast nodes. */
+static bool _can_back(job_record_t *j,node_record_t *n)
+{
+    return j && j->part_ptr && j->part_ptr->node_bitmap &&
+        bit_test(j->part_ptr->node_bitmap,n->index) && _eligible(n,j->job_id,1);
+}
+static bool _has_cover(job_record_t *j,node_record_t *exclude,unsigned goal)
+{
+    if (!goal) return true;
+    for (int k=0;k<node_record_count;k++) {
+        node_record_t *n=node_record_table_ptr[k];
+        if (n!=exclude && sop.health[k]==SOP_READY && _sop_idle(n) &&
+            _public_unit(n) && _can_back(j,n) && !--goal) return true;
+    }
+    return false;
+}
+static bool _preserves_cover(node_record_t *n)
+{
+    if (!sop.guard) return true;
+    for (unsigned i=0;i<registrations_n;i++) {
+        standby_t *p=registrations+i;
+        if (p->retired || !p->rigid) continue;
+        job_record_t *j=find_job_record(p->owner);
+        if (!j || !IS_JOB_RUNNING(j) || _private(p,j) || !_can_back(j,n)) continue;
+        if (!_has_cover(j,n,sop.guard)) return false;
+    }
+    return true;
+}
 static job_record_t *_borrow_candidate(standby_t *p)
 {
     job_record_t *owner=find_job_record(p->owner);
@@ -151,7 +181,8 @@ static job_record_t *_borrow_candidate(standby_t *p)
     for (int i=0;i<node_record_count;i++)
         if (sop.health[i]==SOP_READY && _sop_idle(node_record_table_ptr[i]) &&
             _public_unit(node_record_table_ptr[i])) cover++;
-    if (!cover || cover>sop.guard) return NULL;
+    if (!cover || cover>sop.guard ||
+        (p->rigid && !_has_cover(owner,NULL,_standby_floor(p)))) return NULL;
     if (_gp_mode("adaptive") && ((!sop.fixed && !pressure.count) || cover<_standby_floor(p)))
         return NULL;
     job_record_t *b=_ordinary(p->spare,&work,0);

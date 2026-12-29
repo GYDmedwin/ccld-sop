@@ -16,7 +16,7 @@ from cluster_manager.config.global_config import (
 )
 from ccld_sop.policy import Action, Evidence, Plan, Resources, decide
 from adapters.observation import TrainingReview
-from adapters.runtime import RuntimeInbox
+from adapters.runtime import RuntimeInbox, DEVICE_KINDS
 from adapters.impact import JobReports
 from adapters.assistance import JobAssistance
 from adapters.resources import recheck
@@ -94,7 +94,8 @@ class Planner:
         self.updated = None
         self.last_coverage = None
         self.last_follow_up = None
-        self.site_check = None
+        from adapters.inspection import JobCheck
+        self.site_check = JobCheck(self.root)
         self.progress_at = time.monotonic()
         self.alarm_at = None
         self.transport = False
@@ -188,6 +189,63 @@ class Planner:
             return None
         return b["committed"]
 
+    def _review(self, host, owned, finding=None):
+        # A device symptom is a reason for a site check. Only a failed
+        # whole-host test excludes the current job's surviving devices.
+        entry = self.reviews.get(host)
+        if not entry or entry["status"] == "NORMAL":
+            entry = self.reviews[host] = dict(
+                ticket=secrets.token_hex(8), status="local_check_failed"
+            )
+            if finding:
+                entry.update(finding=finding, component=True)
+        elif not finding:
+            entry.pop("component", None)
+        if finding:
+            targets = entry.setdefault("targets", [])
+            if not any((f["kind"], f["device"]) == (finding["kind"], finding["device"])
+                       for f in targets):
+                targets.append(finding)
+                entry.setdefault("finding", finding)
+                entry.setdefault("pending", []).append(finding)
+        if not self.capacity or (not entry.get("pending") and
+                                 entry["status"] not in ("local_check_failed", "unknown")):
+            return
+        try:
+            if owned is None:
+                # The grant may already have extended the allocation.
+                ok, members = self.manager.slurm_mgr.get_job_nodes(verbose=False)
+                if not ok or not members or host not in members:
+                    entry["status"] = "unknown"
+                    return
+                owned = frozenset(members)
+            pending = entry.get("pending")
+            if not pending:
+                entry["status"] = self.capacity.port.refer(host, owned, entry["ticket"])
+            while pending:
+                entry["status"] = self.capacity.port.refer(host, owned, entry["ticket"], pending[0])
+                pending.pop(0)
+            entry.pop("pending", None)
+        except (OSError, ValueError, RuntimeError, KeyError):
+            logger.exception("Unable to confirm site inspection request")
+            entry["status"] = "unknown"
+        self.dirty = True
+
+    def review_devices(self, updates):
+        if not updates or not self.capacity or getattr(
+            self.capacity.port, "device_reviews", False
+        ) is not True:
+            return
+        hosts = {item.get("host") for item in self.view.instances.values()}
+        for update in updates:
+            for observation in update.hardware:
+                if observation.host not in hosts or observation.kind not in DEVICE_KINDS:
+                    continue
+                self._review(observation.host, None, dict(
+                    kind=observation.kind, device=observation.device,
+                    observed_ns=observation.observed_ns,
+                ))
+
     def probe(self, hosts, now, key):
         if self.refresh or self.probe_key != key or now >= self.retry_after:
             try:
@@ -196,29 +254,13 @@ class Planner:
                 logger.exception("CM resource recheck failed")
                 self.resources = Resources(unavailable=frozenset(self.down))
             for host in sorted(self.resources.check_failed & set(hosts)):
-                # Ordinary exits, observed slowness and lost ownership never refer.
-                if host not in self.reviews or self.reviews[host]["status"] == "NORMAL":
-                    self.reviews[host] = dict(
-                        ticket=secrets.token_hex(8), status="local_check_failed"
-                    )
-                entry = self.reviews[host]
-                if self.capacity and entry["status"] in (
-                    "local_check_failed",
-                    "unknown",
-                ):
-                    try:
-                        entry["status"] = self.capacity.port.refer(
-                            host, self.resources.owned, entry["ticket"]
-                        )
-                    except (OSError, ValueError, RuntimeError, TimeoutError):
-                        logger.exception("Unable to confirm site inspection request")
-                        entry["status"] = "unknown"
-                    self.dirty = True
+                self._review(host, self.resources.owned)
             # A new local PASS cannot settle an outstanding site inspection.
             excluded = frozenset(
                 h
                 for h, r in self.reviews.items()
-                if r["status"] not in ("NORMAL", "local_check_failed")
+                if (not r.get("component") or h not in hosts)
+                and r["status"] not in ("NORMAL", "local_check_failed")
             )
             if excluded:
                 self.resources = replace(
@@ -232,8 +274,20 @@ class Planner:
             self.retry_after = now + float(INTERVAL_MONITOR)
         return self.resources
 
+    def reroute(self, report):
+        """Decide before a synchronized path switch, independently of CONTINUE."""
+        from adapters.reroute import evaluate
+        link = getattr(self, "job_link", None)
+        if link and not link.sync():
+            return dict(action="WAIT", reason="site_supervision", pairs=[])
+
+        return evaluate(self, report)
+
     def evaluate(self):
         """Called after draining a batch, and on idle ticks for incomplete evidence."""
+        link = getattr(self, "job_link", None)
+        if link and not link.sync():
+            return JobCommand.NONE
         if self.executor and self.executor.activated:
             # This inbox belongs to the retired generation. The new workers
             # report to a fresh inbox, even when all hosts stayed the same.
@@ -248,6 +302,8 @@ class Planner:
         if common != self.updated:
             self.updated = common
             self.progress_at = now
+        if self.capacity and self.capacity.hold:
+            self.capacity.recheck()
         if self.alarm_at is not None and common and common > self.alarm_at:
             self.alarm_at = None
         alarm = bool(view.alerts or view.pair_waits or self.alarm_at is not None)
@@ -287,6 +343,7 @@ class Planner:
             # Missing or truncated transport streams cannot certify delivery.
             health = {"transport": "unconfirmed", "performance": "insufficient"}
         self.runtime_updates = self.inbox.take_anomalies()
+        self.review_devices(self.runtime_updates)
         repairs = health.get("repairs", [])
         pending = (
             unknown
@@ -336,6 +393,7 @@ class Planner:
         benefit = None
         try:
             if session:
+                session.interrupted = facts.interrupted and not facts.conflict
                 session.reconsider(facts)
                 session.poll()
             if (not session or not session.hold) and (
@@ -371,7 +429,9 @@ class Planner:
         if session and now >= self.next_review:
             self.next_review = now + float(INTERVAL_MONITOR)
             for host, item in self.reviews.items():
-                if item["status"] in ("CHECKING", "unknown", "QUARANTINED"):
+                if item.get("pending") or (item["status"] == "unknown" and item.get("component")):
+                    self._review(host, None, item["finding"])
+                if not item.get("pending") and item["status"] in ("CHECKING", "unknown", "QUARANTINED"):
                     try:
                         result = session.port.disposition(host, item["ticket"])
                     except (OSError, RuntimeError, ValueError, KeyError):
@@ -396,6 +456,9 @@ class Planner:
         if benefit is not None:
             summary["benefit"] = benefit
         review = self.inbox.review.check(view, health)
+        owner = getattr(self.inbox, "impact_owner", None)
+        if owner and not self.reports.last:
+            owner.progress(self.inbox, review)
         if review:
             summary["training_review"] = review
             if (
@@ -447,7 +510,7 @@ class Planner:
             key["training"] = health.get("training", "insufficient")
         if plan.reason == "no_authorized_spare" and facts.replay_from is not None:
             key["single_dp_shrink_feasible"] = self.dp.request["minimum"] == 0
-        if plan.scope == "whole_job":
+        if plan.scope in ("whole_job", "elastic_checkpoint"):
             key["checkpoint_dir"] = str(view.checkpoint)
         if (
             self.dirty
@@ -485,6 +548,7 @@ class Planner:
             in (
                 "no_recovery_point",
                 "missing_checkpoint_executor",
+                "unverified_partition",
                 "reconcile_allocation",
             )
             or self.view.steps
@@ -524,6 +588,10 @@ class Planner:
             )
 
     def publish(self):
+        link = getattr(self, "job_link", None)
+        if link and not link.sync():
+            self.pending = None
+            return
         if self.pending is None:
             return
         atomic_json(self.path, self.pending)

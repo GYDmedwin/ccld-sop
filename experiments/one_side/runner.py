@@ -142,11 +142,54 @@ def run(stack, trial):
 
     collector = launch("rolling", sock, "serve", "0", sock)
     rank = int(env["NODE_RANK"])
-    inbox = Inbox(root, "mixed")
+    route_wait = time.sleep
+    planner = None
+    if not rank and not resume:
+        from adapters.reroute import listen
+        from live import manager, Step
+
+        m = manager(root, Step([]))
+        planner = m.ctx.sop_planner
+        if os.environ.get("SOP_GATE_TRIAL", "").startswith("hold"):
+            # Fault fixture: replay an outstanding, unresolved job handoff.
+            (root / "hold.json").write_text(json.dumps(dict(
+                **planner.inbox.binding, job=planner.inbox.job, action="HOLD",
+                reason="handoff_unknown",
+            )))
+        inbox = planner.inbox
+        route_wait = stack.enter_context(listen(planner))
+    else:
+        inbox = Inbox(root, "mixed")
     relay = NodeRelay(root, "mixed") if rank else None
     from boundary import BoundaryHealth
 
-    inbox._transport_health = BoundaryHealth()
+    if os.getenv("SOP_INFLIGHT") == "1" and os.getenv("SOP_GATE_TRIAL"):
+        from adapters.flight import FlightHealth
+
+        legacy = os.getenv("CCLD_SOP_LEGACY_REROUTE") == "1"
+        inbox._transport_health = (
+            FlightHealth.from_command(planner)
+            if planner and not legacy and (root / "reroute.jsonl").exists()
+            else FlightHealth(legacy=legacy)
+        )
+    else:
+        inbox._transport_health = (
+            BoundaryHealth.from_command(planner)
+            if planner and (root / "reroute.jsonl").exists()
+            else BoundaryHealth()
+        )
+    trace = None
+    priority = False
+    if planner and os.getenv("SOP_INFLIGHT") == "1":
+        # Both receiver timing arms keep the same Job policy.
+        mode = "eager" if trial.startswith(("probe", "fan")) else trial.rstrip("0123456789")
+        priority = mode in ("job", "eager")
+        if mode in ("urgent", "serial", "eager"):
+            from dispatch import DispatchTrace
+
+            trace = DispatchTrace(stack, planner, mode)
+        if not trial.startswith(("serial", "legacy")):
+            stack.enter_context(inbox.runtime_events.background_probe())
     bus = EventBus()
     peer = stack.enter_context(link(rank))
     probes = ProbeLink(inbox, peer, relay)
@@ -202,8 +245,10 @@ def run(stack, trial):
     previous = None
     sealed = False
 
-    def tick():
+    def tick(*, check=False):
         nonlocal cursor, pending, eof, previous, sealed
+        if trace:
+            start = section = trace.start()
         try:
             rows = db.execute(
                 "select rowid,body from parts where rowid>? order by rowid", (cursor,)
@@ -250,6 +295,8 @@ def run(stack, trial):
                 file=collective[r],
             )
         waiting[:] = keep
+        if trace:
+            section = trace.finish("collect", section)
         if relay:
             relay.probe.begin_batch()
         probes.poll()
@@ -297,12 +344,30 @@ def run(stack, trial):
                     print(json.dumps(msg), file=f)
         if resume or sealed:
             return
+        if trace:
+            section = trace.finish("relay", section)
         read_training(inbox, bus)
         inbox.next_poll = 0
         inbox.poll(bus)
         while (event := bus.get_event_nowait()) is not None:
             inbox.receive(event)
-        status = inbox.poll_transport()
+            planner.handle(event)
+        if trace:
+            section = trace.finish("events", section)
+        if check:
+            # Drain the whole event batch (including exits) before deciding.
+            # One cooperative check, then always finish evaluation and publication.
+            route_wait(0, trace=trace, at="events")
+            if trace:
+                section = trace.finish("priority", section)
+        if os.environ.get("SOP_GATE_TRIAL") and not planner.view.exits:
+            planner.evaluate()
+            if trace:
+                section = trace.finish("evaluate", section)
+            planner.publish()
+            status = planner.last_health or {}
+        else:
+            status = inbox.poll_transport()
         if (
             (root / "saved").exists()
             and status.get("common") == 89
@@ -338,6 +403,10 @@ def run(stack, trial):
                 file=history,
             )
 
+        if trace:
+            trace.finish("publish", section)
+            trace.tick(start)
+
     deadline = time.monotonic() + 242
     while any(p.poll() is None for p in procs):
         if any(p.poll() not in (None, 0) for p in procs):
@@ -345,10 +414,19 @@ def run(stack, trial):
                 if p.poll() not in (None, 0):
                     print("failed", r, (root / f"rank-{r}.log").read_text()[-1740:])
             raise RuntimeError("worker failed")
-        tick()
+        controlled = trace and trace.observe_first
+        tick(check=priority and not controlled)
         if time.monotonic() > deadline:
             raise TimeoutError("training")
-        time.sleep(0.055)
+        if controlled:
+            # One real observation on socket readiness in both timing arms.
+            if route_wait(0.055, trace=trace, defer=True):
+                tick(check=priority)
+                route_wait(0, trace=trace)
+        elif trace:
+            route_wait(0.055, trace=trace)
+        else:
+            route_wait(0.055)
     time.sleep(0.2)
     collector.terminate()
     cr = collector.wait(12)
@@ -365,7 +443,7 @@ def run(stack, trial):
             time.sleep(0.04)
         assert not pending
         tick()
-        assert resume or sealed
+        assert resume or sealed or os.environ.get("SOP_GATE_TRIAL")
         print("done", trial, flush=True)
     assert not waiting
     print("receipts", rank, [p.wait() for p in procs], cr)

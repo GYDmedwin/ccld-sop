@@ -19,6 +19,7 @@ def report(name, signal):
 class Inspection:
     name: str
     generation: int
+    ticket: str | None = None
 
     def report(self, result):
         # Never fetch the current generation when an old callback fires.
@@ -27,14 +28,18 @@ class Inspection:
 
 def check(name):
     status = report(name, "CHECK") or ""
-    generation = status.removeprefix("SOP2/CHECKING/")
-    if not generation.isdecimal() or int(generation) <= 0:
+    fields = status.split("/")
+    if (len(fields) not in (3, 4, 7) or fields[:2] != ["SOP2", "CHECKING"]
+            or not fields[2].isdecimal() or int(fields[2]) <= 0):
         raise RuntimeError(f"missing inspection round for {name}")
-    return Inspection(name, int(generation))
+    return Inspection(name, int(fields[2]), fields[3] if len(fields) > 3 else None)
 
 
-def inspect(name):
+def inspect(name, *, review=False):
     node = state(name)
+    if review:
+        from adapters.metastack.health import vacant
+        return vacant(node) and "gpu:8" in node["Gres"]
     return (
         node["State"] == "IDLE"
         and node["GresUsed"].split("(")[0] == "gpu:0"

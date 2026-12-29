@@ -368,16 +368,33 @@
  """Observation only. Two-rank DP, one constant gradient bucket per update.
  Transfer receipts never imply hardware attribution or permission to roll back.
  """
-@@ -48,6 +49,9 @@
+@@ -35,9 +36,9 @@
+         if target.setdefault(key, row) != row:
+             self.invalid = True
+ 
+-    def poll(self, inbox):
++    def ingest(self, inbox, kinds):
+         for r in range(inbox.view.world):
+-            for kind in ("transport", "collective", "worker"):
++            for kind in kinds:
+                 f = inbox.root / f"{kind}-{r}.jsonl"
+                 if not f.exists():
+                     continue
+@@ -48,8 +49,14 @@
                              self.invalid = True
                              continue
                          self.add(kind, row)
 +                        if (kind == "transport" and hasattr(inbox, "runtime_events")
-+                                and row.get("event") in ("rx_cq_error", "boundary_switch", "failed")):
++                                and row.get("event") in ("qp_readback", "rx_cq_error", "boundary_switch", "failed")):
 +                            inbox.runtime_events.transport(row)
                      except (KeyError, TypeError, ValueError):
                          self.invalid = True
++
++    def poll(self, inbox):
++        self.ingest(inbox, ("transport", "collective", "worker"))
          try:
+             return self.assess(inbox.view)
+         except (KeyError, TypeError, ValueError, ArithmeticError):
 --- a/cluster_manager/node_management/recovery_channel.py
 +++ b/cluster_manager/node_management/recovery_channel.py
 @@ -1,5 +1,6 @@
@@ -430,3 +447,134 @@
          reply=self.s.run('squeue','-h','-j',self.job,'-o','%k')
          record=self.s.fields(self.s.run('scontrol','-o','show','node',node))
          require(reply=='VERIFIED:'+self.sent+':'+node and record['State']=='ALLOCATED'
+--- a/cluster_manager/runtime/rail_health.py
++++ b/cluster_manager/runtime/rail_health.py
+@@ -160,22 +160,25 @@
+             repairs=repairs,
+             dp_groups=len(pairs),
+         )
+-        if common < 2:
++        # A replacement has no samples from the previous processes. Keep
++        # global steps for evidence, and index timing from the confirmed load.
++        origin = getattr(view.steps, "base", None) or 0
++        if common - origin < 2:
+             return bad if repairs else result
+         end = {}
+         for r in ranks:
+             u = self.updates[r]
+             if any(
+                 i not in u or u[i]["worker_pid"] != view.instances[r]["pid"]
+-                for i in range(1, common + 1)
+-            ):
+-                return bad
+-            end[r] = [u[i]["mono"] for i in range(1, common + 1)]
++                for i in range(origin + 1, common + 1)
++            ):
++                return bad
++            end[r] = [u[i]["mono"] for i in range(origin + 1, common + 1)]
+             if end[r] != sorted(end[r]):
+                 return bad
+ 
+         def step(r, t):
+-            i = bisect_left(end[r], t) + 1
++            i = origin + bisect_left(end[r], t) + 1
+             if i <= common and self.updates[r][i]["begin"] <= t:
+                 return i
+             return None
+@@ -200,12 +203,12 @@
+         result["sending_ranks"] = {k: sorted(v) for k, v in active.items()}
+         if any(
+             len({self.updates[r][i]["samples"] for r in ranks}) != 1
+-            for i in range(1, common + 1)
++            for i in range(origin + 1, common + 1)
+         ):
+             return bad
+-        ref_end = min((f["step"] - 1 for f in repairs), default=12 + self.reference)
++        ref_end = min((f["step"] - 1 for f in repairs), default=origin + 12 + self.reference)
+         post = max((f["step"] for f in repairs), default=ref_end) + 1
+-        if common < ref_end or ref_end <= self.reference:
++        if common < ref_end or ref_end - origin <= self.reference:
+             return result
+         # Require paired, identical operations in every gradient group and
+         # align them independently with the two local training clocks.
+@@ -241,7 +244,7 @@
+                 return None
+             # Throughput over a full interval. Late pipeline ranks must commit too.
+             step_ms = (
+-                max(end[r][last - 1] - end[r][first - 2] for r in ranks)
++                max(end[r][last - origin - 1] - end[r][first - origin - 2] for r in ranks)
+                 / len(ids)
+                 / 1e6
+             )
+--- a/cluster_manager/launcher/fault_detection.py
++++ b/cluster_manager/launcher/fault_detection.py
+@@ -174,13 +174,14 @@
+         return result
+ 
+ 
+-    def parse_clush_output(self, output: str) -> list[str]:
++    def parse_clush_output(self, output: str, *, expected=None):
+         """解析 clush 输出：
+         1）PASSED → 直接通过
+         2）仅包含 ib_pcs_link_down[HCAx] 且 Counter < 5 → 降级通过
+         """
+         passed_nodes = []
+-
++        # SOP: only an explicit per-host result can certify or reject a host.
++        seen = set()
+         lines = output.splitlines()
+         clean_lines = [line.strip() for line in lines if line.strip()]
+ 
+@@ -206,6 +207,8 @@
+                 if i < n and clean_lines[i] == '---------------':
+                     i += 1
+ 
++                elif expected is not None:
++                    return None
+                 result = None
+                 counter = None
+ 
+@@ -218,6 +221,8 @@
+ 
+                     # 解析 CHECK RESULT
+                     if current_line.startswith('[CHECK RESULT]:'):
++                        if expected is not None and result is not None:
++                            return None
+                         result = current_line.split(':', 1)[1].strip()
+                         i += 1
+                         continue
+@@ -265,12 +270,20 @@
+                             is_passed = True
+ 
+                 # 记录通过节点
++                if expected is not None:
++                    hosts = list(node_expr_parser(node_expr))
++                    if (not hosts or len(set(hosts)) != len(hosts) or seen.intersection(hosts)
++                            or not result or (not is_passed and result != "FAILED")):
++                        return None
++                    seen.update(hosts)
+                 if is_passed:
+                     passed_nodes.extend(node_expr_parser(node_expr))
+ 
+             else:
+                 i += 1
+ 
++        if expected is not None and (seen != set(expected) or not seen):
++            return None
+         return passed_nodes
+ 
+     def cross_check(self, hostfile):
+@@ -407,7 +420,12 @@
+                 self.write_run_nhc_error(output)
+             return [], [], False
+ 
+-        passed = self.parse_clush_output(output)
++        try:
++            passed = self.parse_clush_output(output, expected=all_nodes)
++        except (ValueError, TypeError, IndexError):
++            return [], [], False
++        if passed is None:
++            return [], [], False
+         failed = [node for node in all_nodes if node not in passed]
+ 
+         if len(failed) > 0:

@@ -26,12 +26,14 @@ typedef struct {
     unsigned progress,remaining,redo;
 } sop_req_t;
 static struct {
-    sop_req_t queue[SOP_LIMIT];
+    sop_req_t queue[SOP_LIMIT], *returning[SOP_LIMIT];
     sop_health_t health[SOP_LIMIT];
     unsigned count, budget, guard, fixed;
     uint64_t inspection[SOP_LIMIT], last_inspection;
-    /* An ordinary host under site review is never a new standby. */
-    char referral[SOP_LIMIT][17];
+    /* Preserve a referral independently of whether this was a pool node. */
+    char referral[SOP_LIMIT][17], finding[SOP_LIMIT][2048];
+    bool return_to_pool[SOP_LIMIT];
+    uint32_t reviewer[SOP_LIMIT];
     uint64_t window_ms;
     unsigned ids[SOP_LIMIT],rigid[SOP_LIMIT],registered;
     unsigned prev_target,prev_ready,prev_q,prev_wait,prev_n;
@@ -83,6 +85,13 @@ static bool _sop_idle(node_record_t *n)
            !IS_NODE_COMPLETING(n) && !n->run_job_cnt && !n->comp_job_cnt &&
            bit_test(idle_node_bitmap,n->index) && bit_test(avail_node_bitmap,n->index);
 }
+/* A released, drained source may be inspected but cannot supply capacity. */
+static bool _review_idle(node_record_t *n)
+{
+    return _sop_idle(n) || (n && sop.referral[n->index][0] &&
+           IS_NODE_DRAIN(n) && IS_NODE_IDLE(n) && !IS_NODE_DOWN(n) &&
+           !IS_NODE_COMPLETING(n) && !n->run_job_cnt && !n->comp_job_cnt);
+}
 static void _return_clock(node_record_t *,sop_health_t,const char *);
 static void _sop_set(node_record_t *n,sop_health_t next,uint32_t jid,const char *why)
 {
@@ -93,6 +102,22 @@ static void _sop_set(node_record_t *n,sop_health_t next,uint32_t jid,const char 
     xfree(n->comment);
     n->comment=xstrdup_printf("SOP2/%s/%llu",sop_states[next],
         (unsigned long long)(next==SOP_CHECKING?sop.inspection[n->index]:jid));
+    int k=n->index;
+    if (sop.referral[k][0] && strcmp(why,"return_pending")) {
+        /* Keep the ticket discoverable after release, even if the job exits.
+         * Only the return_pending receipt must stay bare during shrink. */
+        char *note=xstrdup_printf("%s/%s%s",n->comment,sop.referral[k],sop.finding[k]);
+        xfree(n->comment);
+        n->comment=note;
+    }
+    if (sop.referral[k][0])
+        info("SOP_SITE DEVICE job=%u node=%s ticket=%s state=%s drain=%d",sop.reviewer[k],
+             n->name,sop.referral[k],sop_states[next],IS_NODE_DRAIN(n)?1:0);
+    if (next==SOP_SUSPECT && sop.returning[k]) {
+        sop_req_t *r=sop.returning[k];
+        info("SOP_SITE RELEASE job=%u request=%s node=%s",r->jid,r->nonce,n->name);
+        sop.returning[k]=NULL;
+    }
     last_node_update=time(NULL);
 }
 static sop_req_t *_sop_parent(uint32_t id)
@@ -108,27 +133,79 @@ static void _start_check(node_record_t *n)
     sop.last_inspection=MAX(_sop_now(),sop.last_inspection+1);
     sop.inspection[n->index]=sop.last_inspection;
 }
+static int _attach_finding(node_record_t *n,uint32_t owner,const char *nonce,
+                           const char *hint,bool idle)
+{
+    char kind[33],dev[49],stamp[21];
+    int end=0;
+    if (*hint && (sscanf(hint,"/%32[a-z_]/%48[a-zA-Z0-9_.:-]/%20[0-9]%n",
+                         kind,dev,stamp,&end)!=3 || !end || hint[end])) return EINVAL;
+    int k=n->index;
+    sop_health_t h=sop.health[k];
+    bool managed=h==SOP_VERIFIED || h==SOP_IN_USE;
+    if (sop.referral[k][0]) {
+        if (strcmp(nonce,sop.referral[k]) || sop.reviewer[k]!=owner ||
+            (h!=SOP_CHECKING && !managed)) return EBUSY;
+        if (!*hint) return SLURM_SUCCESS;
+        /* One target per (kind,device). A new target retires the old round. */
+        size_t key=strrchr(hint,'/')-hint+1;
+        const char *at=sop.finding[k];
+        while (*at) {
+            if (!strncmp(at,hint,key)) return SLURM_SUCCESS;
+            for (int field=0; field<3; field++) {
+                at=strchr(at+1,'/');
+                if (!at) break;
+            }
+            if (!at) break;
+        }
+    } else {
+        if (h!=SOP_NORMAL && !managed && !(idle &&
+            (h==SOP_READY || h==SOP_SUSPECT || h==SOP_CHECKING))) return EBUSY;
+        memcpy(sop.referral[k],nonce,sizeof(sop.referral[k]));
+        sop.reviewer[k]=owner;
+        sop.return_to_pool[k]=managed || (idle && h!=SOP_NORMAL);
+    }
+    size_t offset=strlen(sop.finding[k]);
+    if (offset+strlen(hint)>=sizeof(sop.finding[k])) {
+        /* Never let a truncated set of targets certify a host. */
+        strcpy(sop.finding[k],"/incomplete/-/0");
+    } else memcpy(sop.finding[k]+offset,hint,strlen(hint)+1);
+    if (!managed) _start_check(n);
+    _sop_set(n,managed?h:SOP_CHECKING,managed?owner:0,"owner_referral");
+    return SLURM_SUCCESS;
+}
 static int _refer(job_record_t *j,const char *body)
 {
     char name[16],nonce[17];
     int used=0;
     if (!j->nodes || j->restart_cnt ||
         sscanf(body,"%16[0-9a-f]:%15[^:]:%n",nonce,name,&used)!=2 ||
-        !used || strlen(nonce)!=16 || strcmp(body+used,j->nodes)) return EINVAL;
+        !used || strlen(nonce)!=16 || strncmp(body+used,j->nodes,strlen(j->nodes)))
+        return EINVAL;
+    const char *hint=body+used+strlen(j->nodes);
     node_record_t *n=find_node_record(name);
     if (!n || n->run_job_cnt!=1 || !bit_test(j->node_bitmap,n->index))
         return EINVAL;
+    return _attach_finding(n,j->job_id,nonce,hint,false);
+}
+/* An owned source may leave while an owner referral is pending.
+ * This predicate never admits a replacement or certifies a host. */
+static bool _can_depart(job_record_t *j, node_record_t *n)
+{
+    if (!n || !bit_test(j->node_bitmap,n->index)) return false;
     int k=n->index;
-    if (sop.referral[k][0])
-        return !strcmp(nonce,sop.referral[k])?SLURM_SUCCESS:EBUSY;
-    if (sop.health[k]!=SOP_NORMAL) return EBUSY;
-    memcpy(sop.referral[k],nonce,sizeof(nonce));
-    _start_check(n);
-    _sop_set(n,SOP_CHECKING,j->job_id,"owner_referral");
-    xfree(n->comment);
-    n->comment=xstrdup_printf("SOP2/CHECKING/%llu/%s",
-        (unsigned long long)sop.inspection[k],nonce);
-    return SLURM_SUCCESS;
+    /* A committed replacement is also a training host. Never treat the
+     * unconfirmed donor or a host awaiting return as a second source. */
+    if (sop.health[k]==SOP_VERIFIED) {
+        char owner[sizeof(sop.finding[0])+64];
+        snprintf(owner,sizeof(owner),"SOP2/VERIFIED/%u%s%s%s",j->job_id,
+                 sop.referral[k][0]?"/":"",sop.referral[k],sop.finding[k]);
+        return n->run_job_cnt==1 && !n->comp_job_cnt && n->comment &&
+               !strcmp(n->comment,owner);
+    }
+    return sop.health[k]==SOP_NORMAL ||
+        (sop.health[k]==SOP_CHECKING && sop.referral[k][0] &&
+         sop.inspection[k] && sop.reviewer[k]==j->job_id && n->run_job_cnt==1);
 }
 static sop_req_t *_sop_donor(uint32_t id)
 {
@@ -151,6 +228,10 @@ static void _sop_reply(sop_req_t *r, const char *status, const char *why)
             j->comment=xstrdup_printf("%s:%s:%s",status,r->nonce,r->slot?r->slot->name:"none");
         last_job_update=time(NULL);
     }
+    if (!strcmp(status,"DELIVERED") || !strcmp(status,"VERIFIED") || !strcmp(status,"NO_CAPACITY"))
+        info("SOP_SITE RESOURCE job=%u request=%s status=%s target=%s source=%s ticket=%s",
+             r->jid,r->nonce,status,r->slot?r->slot->name:"-",r->source?r->source->name:"-",
+             r->source && sop.referral[r->source->index][0]?sop.referral[r->source->index]:"-");
     info("SOP_ASYNC decision job=%u request=%s status=%s node=%s reason=%s elapsed_ms=%llu",
          r->jid,r->nonce,status,r->slot?r->slot->name:"none",why,
          (unsigned long long)(_sop_now()-r->created));
@@ -370,7 +451,7 @@ extern void ccld_async_tick(void)
         }
         if (sop.health[k]==SOP_READY && !_sop_idle(n))
             _sop_set(n,SOP_QUARANTINED,0,"native_unavailable");
-        if ((sop.health[k]==SOP_IN_USE || sop.health[k]==SOP_VERIFIED) && _sop_idle(n))
+        if ((sop.health[k]==SOP_IN_USE || sop.health[k]==SOP_VERIFIED) && _review_idle(n))
             _sop_set(n,SOP_SUSPECT,0,"released_needs_check");
     }
     for (unsigned i=0;i<sop.count;i++) {
@@ -382,6 +463,7 @@ extern void ccld_async_tick(void)
                 /* No ACK. Only native completion closes the handoff, and
                  * only subsequent PASS closes the physical shortage. */
                 r->stage=SOP_DECLINED;
+                info("SOP_SITE RETURN job=%u request=%s node=%s",r->jid,r->nonce,n->name);
                 info("SOP_ASYNC unverified_return job=%u request=%s node=%s",
                      r->jid,r->nonce,n->name);
             }
@@ -400,11 +482,12 @@ extern void ccld_async_tick(void)
             served++;
     }
     _guard();
+    if (_joint()) {
+        _match_minimum(now);
+        _joint_dispatch(now);
+        return;
+    }
     for (int priority=1;priority>=0;priority--) {
-        if (!priority && _joint()) {
-            _joint_dispatch(now);
-            break;
-        }
         for (unsigned i=0;i<sop.count;i++) {
             sop_req_t *r=&sop.queue[i];
             job_record_t *j;
@@ -447,7 +530,24 @@ extern int ccld_node_command(update_node_msg_t *msg)
     _sop_config();
     h=sop.health[n->index];
     for (int i=0;i<node_record_count;i++)
-        if (sop.health[i]!=SOP_NORMAL && !sop.referral[i][0]) enrolled++;
+        if (sop.health[i]!=SOP_NORMAL && (!sop.referral[i][0] || sop.return_to_pool[i])) enrolled++;
+    /* A site-only referral never accepts a former owner's Job RPC. Recheck
+     * the current owner or vacancy under the same lock as the node update. */
+    if (!strncmp(op,"LATE:",5)) {
+        unsigned origin,current;
+        char nonce[17];
+        int used=0;
+        if (sscanf(op+5,"%10u:%10u:%16[0-9a-f]%n",&origin,&current,nonce,&used)!=3 ||
+            !used || !origin || strlen(nonce)!=16 || op[5+used]!='/') return EINVAL;
+        if (current) {
+            job_record_t *j=find_job_record(current);
+            if (!j || !IS_JOB_RUNNING(j) || j->restart_cnt || !j->node_bitmap ||
+                n->run_job_cnt!=1 || !bit_test(j->node_bitmap,n->index)) return EBUSY;
+        } else if (!_sop_idle(n)) return EBUSY;
+        int rc=_attach_finding(n,current?current:origin,nonce,op+5+used,!current);
+        if (!rc) review_until[n->index]=0;
+        return rc;
+    }
     if (!strncmp(op,"PRESSURE:",9)) return _pressure_report(op+9);
     if (!strcmp(op,"PULSE") && (_rs_enabled() || _joint())) {
         ccld_async_tick();
@@ -475,16 +575,27 @@ extern int ccld_node_command(update_node_msg_t *msg)
         ccld_async_tick();
         return SLURM_SUCCESS;
     }
-    if (!strcmp(op,"CHECK") && _sop_idle(n) &&
+    if (!strcmp(op,"RECHECK") && h==SOP_CHECKING && ticket[0] && _review_idle(n)) {
+        /* A repair following an inconclusive probe invalidates its callbacks. */
+        _start_check(n);
+        next=SOP_CHECKING;
+    }
+    else if (!strcmp(op,"CHECK") && _review_idle(n) &&
         ((h==SOP_NORMAL && enrolled<sop.budget) || h==SOP_QUARANTINED || h==SOP_SUSPECT))
     {
         /* Global within this controller, including two checks in one tick. */
         _start_check(n);
         next=SOP_CHECKING;
     }
-    else if (!strcmp(op,"PASS") && h==SOP_CHECKING && _sop_idle(n))
-        next=ticket[0]?SOP_NORMAL:SOP_READY;
-    else if (!strcmp(op,"FAIL") && h==SOP_CHECKING && (!ticket[0] || _sop_idle(n)))
+    else if (h==SOP_CHECKING && _review_idle(n) &&
+             !strcmp(op,sop.finding[n->index][0]?"COVERED":"PASS")) {
+        /* A generic pool PASS cannot settle a device referral. Under DRAIN
+         * retain the ticket until the pool can recheck native eligibility. */
+        bool pool=!ticket[0] || sop.return_to_pool[n->index];
+        next=!pool?SOP_NORMAL:(_sop_idle(n)?SOP_READY:SOP_SUSPECT);
+        op="PASS";
+    }
+    else if (!strcmp(op,"FAIL") && h==SOP_CHECKING && (!ticket[0] || _review_idle(n)))
         next=SOP_QUARANTINED;
     else if (!strcmp(op,"SUSPECT") && (h==SOP_READY || h==SOP_LEASED) && !n->run_job_cnt)
         next=SOP_SUSPECT;
@@ -492,11 +603,11 @@ extern int ccld_node_command(update_node_msg_t *msg)
     if (next!=SOP_CHECKING) sop.inspection[n->index]=0;
     review_until[n->index]=0;
     _sop_set(n,next,0,op);
-    if (ticket[0]) {
-        xfree(n->comment);
-        n->comment=xstrdup_printf("SOP2/%s/%llu/%s",sop_states[next],
-            (unsigned long long)sop.inspection[n->index],ticket);
-        if (next==SOP_NORMAL) ticket[0]='\0';
+    if ((next==SOP_NORMAL || next==SOP_READY) && ticket[0]) {
+        sop.return_to_pool[n->index]=false;
+        ticket[0]='\0';
+        sop.reviewer[n->index]=0;
+        sop.finding[n->index][0]='\0';
     }
     if (next==SOP_READY) _live_refill(n);
     ccld_async_tick();
@@ -552,8 +663,10 @@ static int _sop_intent(job_record_t *j,const char *msg)
             !bit_test(j->node_bitmap,r->slot->index) || IS_NODE_DRAIN(r->slot) ||
             IS_NODE_DOWN(r->slot) || IS_NODE_COMPLETING(r->slot)) return EINVAL;
         if (r->source) {
-            if (!bit_test(j->node_bitmap,r->source->index) ||
-                sop.health[r->source->index]!=SOP_NORMAL) return EINVAL;
+            if (!_can_depart(j,r->source)) return EINVAL;
+            /* Retire any inspection started before the native handoff. */
+            sop.inspection[r->source->index]=0;
+            sop.returning[r->source->index]=r;
             _sop_set(r->source,SOP_IN_USE,r->jid,"return_pending");
         }
         r->stage=SOP_ACK;
@@ -640,7 +753,8 @@ static bool _sop_admit(job_desc_msg_t *d)
     char *host;
     while ((host=hostlist_shift(hosts))) {
         node_record_t *n=find_node_record(host);
-        if (!n || sop.health[n->index]!=SOP_NORMAL) ok=false;
+        if (!n || sop.health[n->index]!=SOP_NORMAL ||
+            IS_NODE_DRAIN(n) || IS_NODE_DOWN(n)) ok=false;
         free(host);
     }
     hostlist_destroy(hosts);
@@ -663,6 +777,29 @@ static bool _sop_merge_allowed(job_record_t *j,job_record_t *donor)
 static void _sop_merged(job_record_t *j,job_record_t *d)
 {
     sop_req_t *r=_sop_parent(j->job_id);
+#ifdef HAVE_FRONT_END
+    /* The pinned linear plugin merges the per-node GRES arrays but leaves
+     * the old total. A later shrink can then delete the entire allocation
+     * record. Reconcile the job only, never zero a node's device counters. */
+    if (j->gres_list_alloc) {
+        list_itr_t *it=list_iterator_create(j->gres_list_alloc);
+        gres_state_t *state;
+        while ((state=list_next(it))) {
+            gres_job_state_t *g=state->gres_data;
+            if (!g || !g->gres_cnt_node_alloc || g->total_gres==NO_CONSUME_VAL64 ||
+                g->node_cnt!=bit_set_count(j->node_bitmap)) continue;
+            uint64_t total=0;
+            for (uint32_t i=0;i<g->node_cnt;i++) total+=g->gres_cnt_node_alloc[i];
+            if (total!=g->total_gres) {
+                info("SOP_ASYNC gres job=%u nodes=%u before=%llu allocated=%llu",
+                     j->job_id,g->node_cnt,(unsigned long long)g->total_gres,
+                     (unsigned long long)total);
+                g->total_gres=total;
+            }
+        }
+        list_iterator_destroy(it);
+    }
+#endif
     r->stage=SOP_MERGING;
     r->donor=d->job_id;
     _sop_set(r->slot,SOP_TRANSFERRING,r->jid,"merge");

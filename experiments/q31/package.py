@@ -66,6 +66,50 @@ def package(
         # Native sources have a single build location, /ft/metastack.
         copy(ROOT / "adapters", kit / "adapters", "controller")
         copy(ROOT / "ccld_sop", kit / "ccld_sop")
+        if not cover or historical or driver_dispatch:
+            # The earlier single-price and archived policy kits predate
+            # concurrent device review. Restore their wire format together.
+            subprocess.run(
+                ["git", "apply", "--no-index", "--reverse", str(here / "to_convergence.patch")],
+                cwd=kit, check=True,
+            )
+            subprocess.run(
+                ["git", "apply", "--no-index", "--reverse", str(here / "to_delayed.patch")],
+                cwd=kit, check=True,
+            )
+            subprocess.run(
+                ["git", "apply", "--no-index", "--reverse", str(here / "to_watch.patch")],
+                cwd=kit, check=True,
+            )
+            subprocess.run(
+                ["git", "apply", "--no-index", "--reverse", str(here / "to_continuity.patch")],
+                cwd=kit, check=True,
+            )
+            (kit / "adapters/metastack/incidents.py").unlink()
+            subprocess.run(
+                ["git", "apply", "--no-index", "--reverse", str(here / "to_late.patch")],
+                cwd=kit, check=True,
+            )
+            subprocess.run(
+                ["git", "apply", "--no-index", "--reverse", str(here / "to_down.patch")],
+                cwd=kit, check=True,
+            )
+            subprocess.run(
+                ["git", "apply", "--no-index", "--reverse", str(here / "to_c3.patch")],
+                cwd=kit, check=True,
+            )
+            subprocess.run(
+                ["git", "apply", "--no-index", "--reverse", str(here / "to_c2.patch")],
+                cwd=kit, check=True,
+            )
+            subprocess.run(
+                ["git", "apply", "--no-index", "--reverse", str(here / "to_c1.patch")],
+                cwd=kit, check=True,
+            )
+            subprocess.run(
+                ["git", "apply", "--no-index", "--reverse", str(here / "to_review.patch")],
+                cwd=kit, check=True,
+            )
         if historical or driver_dispatch:
             # Controller audits with driver dispatch predate both asynchronous
             # readback and the heartbeat ordering fix. Restore that boundary

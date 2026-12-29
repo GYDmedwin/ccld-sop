@@ -3,7 +3,7 @@
  * the help record, when present. The remainder is the existing impact text. */
 typedef struct {
     char attempt[97], epoch[10], revision[10], observed[20];
-    char ticket[17], state[10], reason[65], common[11], request[17];
+    char ticket[17], state[10], reason[65], common[11], request[17], progress[13];
 } sop_help_t;
 
 static bool _help_parse(const char *s, sop_help_t *r)
@@ -12,7 +12,9 @@ static bool _help_parse(const char *s, sop_help_t *r)
     return sscanf(s,"SOP3:HELP:%96[a-zA-Z0-9_.:-]/%9[0-9]/%9[0-9]/%19[0-9]/"
                     "%16[0-9a-f]/%9[a-z]/%64[a-z0-9_]/%10[0-9-]/%16[0-9a-f-]%n",
                   r->attempt,r->epoch,r->revision,r->observed,r->ticket,r->state,
-                  r->reason,r->common,r->request,&used)==9 && used && !s[used] &&
+                  r->reason,r->common,r->request,&used)==9 && used &&
+           (!s[used] || (!strcmp(r->state,"open") &&
+              (!strcmp(s+used,"/interrupted") || !strcmp(s+used,"/advanced")))) &&
            atoi(r->revision) && strtoull(r->observed,NULL,10) &&
            strlen(r->ticket)==16 &&
            (!strcmp(r->state,"open") || !strcmp(r->state,"withdrawn")) &&
@@ -64,6 +66,18 @@ static void _store_advisories(job_record_t *j,const char *help,const char *descr
     last_job_update=time(NULL);
 }
 
+/* HELP acknowledgements can race the next NEED. Match the original
+ * controller record, even when the current mailbox already moved on. */
+static bool _unused_minimum(uint32_t job,const char *nonce)
+{
+    for (unsigned i=sop.count; i-- > 0;) {
+        sop_req_t *q=&sop.queue[i];
+        if (q->jid==job && !strcmp(q->nonce,nonce))
+            return q->minimum && q->stage==SOP_DECLINED;
+    }
+    return false;
+}
+
 static int _sop_help(job_record_t *j,const char *msg)
 {
     sop_help_t r;
@@ -79,9 +93,11 @@ static int _sop_help(job_record_t *j,const char *msg)
     if ((prior && atoi(r.revision)<=atoi(a.h.revision)) ||
         (active && !same) || (same && !active) ||
         (withdraw && (!active || strcmp(r.reason,a.h.reason))) ||
-        (active && strcmp(a.h.request,"-") && strcmp(r.request,a.h.request)))
+        (active && strcmp(a.h.request,"-") && strcmp(r.request,a.h.request) &&
+         !(withdraw && !strcmp(r.request,"-") && _unused_minimum(j->job_id,a.h.request))))
         return EINVAL;
     _store_advisories(j,msg,a.description);
     info("SOP_HELP job=%u record=%s",j->job_id,msg);
+    info("SOP_SITE HELP job=%u record=%s",j->job_id,msg);
     return SLURM_SUCCESS;
 }

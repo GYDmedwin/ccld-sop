@@ -4,7 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 import json, logging, os, time
 
-from nodes import get, put, HOSTS, SHARED, ATTEMPT
+from nodes import get, put, HOSTS, SHARED, ATTEMPT, PortUnavailable
 from controller import Client, ALL
 
 LOCAL = Path.cwd() / "bridge"
@@ -62,8 +62,11 @@ class HostPort:
         self.report_impact = client.report_impact
         self.report_assistance = client.report_assistance
 
-    def refer(self, name, owned, ticket):
-        return self.client.refer(NAME[name], [NAME[h] for h in owned], ticket)
+    device_reviews = True
+
+    def refer(self, name, owned, ticket, finding=None):
+        hint = (finding,) if finding else ()
+        return self.client.refer(NAME[name], [NAME[h] for h in owned], ticket, *hint)
 
     def disposition(self, name, ticket):
         return self.client.disposition(NAME[name], ticket)
@@ -98,12 +101,17 @@ class HostPort:
     def cancel(self, r):
         return self.client.cancel(self.request(r))
 
-    def readback(self):
-        reply = self.client.readback()
+    @staticmethod
+    def physical_receipt(reply):
         if reply and reply.get("allocation"):
-            reply["allocation"] = [HOST[x] for x in reply["allocation"]]
+            reply = dict(reply, allocation=[HOST[x] for x in reply["allocation"]])
         if reply and reply["status"] == "DELIVERED":
-            reply["new_host"] = HOST[reply["new_host"]]
+            reply = dict(reply, new_host=HOST[reply["new_host"]])
+        return reply
+
+    def readback(self):
+        reply = self.physical_receipt(self.client.readback())
+        if reply and reply["status"] == "DELIVERED":
             if self.async_readback:
                 self.delay_reply(reply)
             trace("delivered", receipt=reply)
@@ -132,6 +140,16 @@ class StreamPort(HostPort):
     """The private site can finish its check late or deliver a late reply."""
 
     async_readback = True
+    supports_delivery_lookup = True
+
+    def lookup_delivery(self, req):
+        if time.monotonic() < getattr(self, "lookup_unavailable_until", 0):
+            trace("lookup_unavailable", request=req.request_id)
+            return None
+        reply = self.physical_receipt(self.client.lookup_delivery(self.request(req)))
+        if reply:
+            trace("delivery_checked", receipt=reply)
+        return reply
 
     def __init__(self, client):
         super().__init__(client)
@@ -154,7 +172,11 @@ class StreamPort(HostPort):
     def delay_reply(self, reply):
         delay = int(os.environ["HG_REPLY_DELAY"])
         if delay:
-            trace("reply_in_transit", request=reply["request"], delay=delay)
+            # Controlled loss of the independent observation path. Neither
+            # delay changes allocation, training evidence or the job policy.
+            outage = int(os.environ.get("HG_LOOKUP_OUTAGE", "0"))
+            self.lookup_unavailable_until = time.monotonic() + outage
+            trace("reply_in_transit", request=reply["request"], delay=delay, outage=outage)
             time.sleep(delay)
 
     def release(self, r, node, keep):
@@ -182,7 +204,11 @@ class Agents:
 
     def probe(self, h, ticket):
         item = self.collect(self.send(h, "probe", ticket=ticket), 22)
-        assert item["ticket"] == ticket and item["reading"]["kfd"] == 0
+        if item["ticket"] != ticket:
+            raise ValueError("stale probe")
+        if "failed_port" in item:
+            raise PortUnavailable(item["failed_port"])
+        assert item["reading"]["kfd"] == 0
         return item["reading"]
 
     def start(self, client, placement, epoch, request, checkpoint=None):
@@ -219,11 +245,17 @@ def inspect_free(c, agents, h, ticket=None):
         trace("inspection", node=h, round=ticket)
     try:
         data = agents.probe(h, ticket)
-    except Exception:
+    except PortUnavailable:
         c.result(node, ticket, False)
         raise
+    except Exception:
+        # Do not turn loss of the probe itself into hardware evidence.
+        trace("inspection_unknown", node=h, round=ticket)
+        raise
     result = c.result(node, ticket, True)
-    assert result in ("SOP2/READY/0", "SOP2/LEASED/" + str(c.ready()["job"]))
+    assert result.startswith("SOP2/NORMAL/0/") or result in (
+        "SOP2/READY/0", "SOP2/LEASED/" + str(c.ready()["job"])
+    )
     trace("ready", node=h, round=ticket, reading=data, reply=result)
 
 
@@ -409,7 +441,6 @@ def manage(c, agents, job, ticket=None):
         ),
     )
     p = m.ctx.sop_planner
-    m.ctx.sop_inbox._transport_health = BoundaryHealth()
     assert (
         p.inbox.binding == dict(attempt=ATTEMPT, epoch=0)
         and not (ORIGINAL / "switch-offer.json").exists()
@@ -417,6 +448,7 @@ def manage(c, agents, job, ticket=None):
     if streaming:
         health = stream.begin(m, checkpoint_event, trace)
     else:
+        p.inbox._transport_health = BoundaryHealth.from_command(p)
         assert len(list((p.view.checkpoint / "iter_0000089").glob("*.pt"))) == 8
         saved = snapshots(ORIGINAL, "saved")
         checkpoint_event(m, "checkpoint_saved", 89)

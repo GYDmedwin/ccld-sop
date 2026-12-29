@@ -1,0 +1,180 @@
+diff --git a/metastack/ccld_async.inc b/metastack/ccld_async.inc
+index 02909ef..3768704 100644
+--- a/metastack/ccld_async.inc
++++ b/metastack/ccld_async.inc
+@@ -158,6 +158,14 @@ static bool _can_depart(job_record_t *j, node_record_t *n)
+ {
+     if (!n || !bit_test(j->node_bitmap,n->index)) return false;
+     int k=n->index;
++    /* A committed replacement is also a training host. Never treat the
++     * unconfirmed donor or a host awaiting return as a second source. */
++    if (sop.health[k]==SOP_VERIFIED) {
++        char owner[48];
++        snprintf(owner,sizeof(owner),"SOP2/VERIFIED/%u",j->job_id);
++        return n->run_job_cnt==1 && !n->comp_job_cnt && n->comment &&
++               !strcmp(n->comment,owner);
++    }
+     return sop.health[k]==SOP_NORMAL ||
+         (sop.health[k]==SOP_CHECKING && sop.referral[k][0] &&
+          sop.inspection[k] && sop.reviewer[k]==j->job_id && n->run_job_cnt==1);
+@@ -432,11 +440,12 @@ extern void ccld_async_tick(void)
+             served++;
+     }
+     _guard();
++    if (_joint()) {
++        _match_minimum(now);
++        _joint_dispatch(now);
++        return;
++    }
+     for (int priority=1;priority>=0;priority--) {
+-        if (!priority && _joint()) {
+-            _joint_dispatch(now);
+-            break;
+-        }
+         for (unsigned i=0;i<sop.count;i++) {
+             sop_req_t *r=&sop.queue[i];
+             job_record_t *j;
+@@ -696,6 +705,29 @@ static bool _sop_merge_allowed(job_record_t *j,job_record_t *donor)
+ static void _sop_merged(job_record_t *j,job_record_t *d)
+ {
+     sop_req_t *r=_sop_parent(j->job_id);
++#ifdef HAVE_FRONT_END
++    /* The pinned linear plugin merges the per-node GRES arrays but leaves
++     * the old total. A later shrink can then delete the entire allocation
++     * record. Reconcile the job only, never zero a node's device counters. */
++    if (j->gres_list_alloc) {
++        list_itr_t *it=list_iterator_create(j->gres_list_alloc);
++        gres_state_t *state;
++        while ((state=list_next(it))) {
++            gres_job_state_t *g=state->gres_data;
++            if (!g || !g->gres_cnt_node_alloc || g->total_gres==NO_CONSUME_VAL64 ||
++                g->node_cnt!=bit_set_count(j->node_bitmap)) continue;
++            uint64_t total=0;
++            for (uint32_t i=0;i<g->node_cnt;i++) total+=g->gres_cnt_node_alloc[i];
++            if (total!=g->total_gres) {
++                info("SOP_ASYNC gres job=%u nodes=%u before=%llu allocated=%llu",
++                     j->job_id,g->node_cnt,(unsigned long long)g->total_gres,
++                     (unsigned long long)total);
++                g->total_gres=total;
++            }
++        }
++        list_iterator_destroy(it);
++    }
++#endif
+     r->stage=SOP_MERGING;
+     r->donor=d->job_id;
+     _sop_set(r->slot,SOP_TRANSFERRING,r->jid,"merge");
+diff --git a/metastack/joint.inc b/metastack/joint.inc
+index 9a852d2..4db0454 100644
+--- a/metastack/joint.inc
++++ b/metastack/joint.inc
+@@ -193,6 +193,52 @@ static bool _cover_move(const sop_req_t *r,node_record_t *n,unsigned ready,uint6
+     return allow;
+ }
+ 
++/* Resolve only waiting minima. Earlier requests win ties at the current
++ * parent partition tier. A higher tier cannot override a node binding. */
++static void _match_minimum(uint64_t now)
++{
++    for (int k=0;k<node_record_count;k++) {
++        node_record_t *n=node_record_table_ptr[k];
++        if (sop.health[k]!=SOP_READY || !_sop_idle(n)) continue;
++        sop_req_t *best=NULL;
++        unsigned tier=0;
++        for (unsigned i=0;i<sop.count;i++) {
++            sop_req_t *r=sop.queue+i;
++            if (!r->minimum || r->stage!=SOP_WAIT || !_eligible(n,r->jid,1)) continue;
++            job_record_t *j=find_job_record(r->jid);
++            if (!j || !j->part_ptr || !bit_test(j->part_ptr->node_bitmap,k)) continue;
++            if (!best || _sop_tier(j)>tier) {
++                best=r;
++                tier=_sop_tier(j);
++            }
++        }
++        if (best) {
++            info("SOP_ASYNC minimum job=%u tier=%u node=%s",best->jid,tier,n->name);
++            _offer(best,n,now);
++        }
++    }
++}
++
++/* Multiple moves need not compete. Count only interchangeable, unbound
++ * public slots. If in doubt, keep the existing contested comparison. */
++static bool _moves_fit(sop_req_t **moves,unsigned count,unsigned ready)
++{
++    if (count<=1) return count==1;
++    if (ready<sop.guard+count) return false;
++    unsigned common=0;
++    for (int k=0;k<node_record_count;k++) {
++        node_record_t *n=node_record_table_ptr[k];
++        if (sop.health[k]!=SOP_READY || !_sop_idle(n) || _binding(n)) continue;
++        unsigned i=0,work;
++        for (;i<count;i++) {
++            job_record_t *j=find_job_record(moves[i]->jid);
++            if (!j || !j->part_ptr || !bit_test(j->part_ptr->node_bitmap,k)) break;
++        }
++        if (i==count && !_ordinary(n,&work,0) && ++common==count) return true;
++    }
++    return false;
++}
++
+ static void _joint_dispatch(uint64_t now)
+ {
+     unsigned ready=0;
+@@ -237,15 +283,19 @@ static void _joint_dispatch(uint64_t now)
+             }
+             candidates[contenders++]=r;
+         }
+-        bool solo=!b && contenders==1;
+-        if (protected_slot && (!solo || !candidates[0]->typical_fast_us ||
++        bool fits=!b && _moves_fit(candidates,contenders,ready);
++        if (protected_slot && (!fits || contenders!=1 || !candidates[0]->typical_fast_us ||
+             !_cover_move(candidates[0],n,ready,now))) continue;
++        if (contenders>1)
++            info("SOP_ASYNC moves node=%s requests=%u ready=%u guard=%u fit=%u",
++                 n->name,contenders,ready,sop.guard,(unsigned)fits);
+         for (unsigned i=0;i<contenders;i++) {
+             sop_req_t *r=candidates[i];
+-            if (r->typical_fast_us) {
+-                sop_finish_t cost=_sop_finish(r,now,solo);
+-                info("SOP_ASYNC dual job=%u request=%s node=%s ms=%llu basis=%s stay_us=%llu move_us=%llu eligible=%u",
+-                     r->jid,r->nonce,n->name,(unsigned long long)now,solo?"typical":"conservative",
++            if (r->typical_fast_us || fits) {
++                sop_finish_t cost=_sop_finish(r,now,fits && r->typical_fast_us);
++                if (r->typical_fast_us)
++                    info("SOP_ASYNC dual job=%u request=%s node=%s ms=%llu basis=%s stay_us=%llu move_us=%llu eligible=%u",
++                     r->jid,r->nonce,n->name,(unsigned long long)now,fits?"typical":"conservative",
+                      (unsigned long long)cost.stay,(unsigned long long)cost.move,
+                      (unsigned)(cost.move<cost.stay));
+                 /* A priority tier only orders profitable moves. */
+@@ -261,8 +311,8 @@ static void _joint_dispatch(uint64_t now)
+             }
+         }
+         bool move_first;
+-        if ((!best && !b) || (solo && choice && choice->typical_fast_us)) {
+-            if (!solo || !choice || !_solo_finishes_earlier(choice,n,now)) continue;
++        if ((!best && !b) || (fits && choice && choice->typical_fast_us)) {
++            if (!fits || !choice || !_solo_finishes_earlier(choice,n,now)) continue;
+             move_first=true;
+         } else if (choice && b && tier!=_sop_tier(b))
+             move_first=tier>_sop_tier(b);
+diff --git a/adapters/performance.py b/adapters/performance.py
+index b6b24a5..38fd4fb 100644
+--- a/adapters/performance.py
++++ b/adapters/performance.py
+@@ -18,8 +18,13 @@ def measure(inbox, health):
+     seqs = {row["seq"] for row in obs.layouts.values()}
+     (seq,) = seqs
+     rows = obs.updates[0]
+-    batch = rows[1]["samples"]
+-    # Fixed-shape first attempt. Do not project skipped updates as useful work.
++    # The first receipt in a restored generation has a cumulative sample
++    # counter. Keep the absolute step throughout pricing and replay.
++    first = (getattr(steps, "base", None) or 0) + 1
++    counter = rows[first]["samples"]
++    if type(counter) is not int or counter % first:
++        raise ValueError("nonuniform progress")
++    batch = counter // first
+     if (
+         type(seq) is not int
+         or seq <= 0

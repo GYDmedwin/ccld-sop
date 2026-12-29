@@ -363,6 +363,7 @@ def test_hybrid_bridge_forwards_without_claiming_a_spare(
         "Path",
         Mock(side_effect=lambda p: tmp_path / str(p).lstrip("/"), cwd=lambda: tmp_path),
     )
+    (tmp_path / "ctld.log").touch()
     client = bridge.Client("/bridge")
     worker = Thread(target=bridge._serve, daemon=True)
     worker.start()
@@ -395,3 +396,90 @@ def test_hybrid_bridge_forwards_without_claiming_a_spare(
     assert len(controller.receipts) == 1 + int(check_site)
     assert ("SOP3:HELP:" in entry.row) == check_site
     assert entry.count == entry.owner == 1 and entry.queue == 0 and entry.mail == "-"
+
+
+def test_follow_verified_group_only(task, controller):
+    p = task.ctx.sop_planner
+    reports = p.reports
+    token = "abcde123456789ab"
+    reports.connect(controller.bind(p))
+    reports.stopped(token, 50, 600, 12)
+    reports.execution("shrink", token, 24, first=25)
+    steps = SimpleNamespace(issue=None, expected_load=24, first_after_load=25)
+    view = SimpleNamespace(
+        attempt=p.view.attempt,
+        epoch=p.view.epoch + 1,
+        loaded=24,
+        steps=steps,
+        exits={},
+        unavailable={},
+    )
+    inbox = SimpleNamespace(job=reports.job, view=view)
+
+    def observe(step, grade=None, offset=0):
+        steps.common = steps.updated = step
+        steps.samples = step * 12 + offset
+        reports.progress(
+            inbox,
+            dict(
+                state=grade,
+                source="training_log",
+                first=step - 15,
+                last=step,
+                losses=[0.25, 0.27],
+            ),
+        )
+
+    with closing(reports):
+        observe(26)
+        observe(39, "stable")  # includes cold start
+        view.epoch += 1
+        observe(52, "stable")
+        view.epoch -= 1
+        observe(52, "stable", offset=-1)
+        steps.issue = "incomplete"
+        observe(52, "stable")
+        steps.issue = None
+        assert reports.revision == 1
+        observe(41, "degraded")
+        observe(45, "degraded")
+        observe(50)
+        observe(61, "inconclusive")
+        observe(65, "stable")
+        observe(99, "stable")
+        observe(100, "degraded")
+    updates = r.lines(reports.path)
+    assert [(x["common"], x["performance"]) for x in updates] == [
+        (25, "pending"),
+        (41, "degraded"),
+        (50, "degraded"),
+        (61, "degraded"),
+        (65, "stable"),
+    ]
+    assert not reports.pending
+    assert {x["operation"] for x in updates} == {token}
+    assert [x.count for x in controller.receipts] == [1, 2, 3, 3, 4]
+    assert "Replaying up to step 50" in controller.receipts[0].notice
+    assert "Caught up to step 50" in controller.receipts[-1].notice
+
+
+def test_frozen_watermark_and_dedup(controller):
+    base = "SOP3:IMPACT:a/2/{}/123/abcdef0123456789/replace/resumed/41/{}/{}/-/-/-/{}/-"
+    row = base.format(1, 42, "pending", 45)
+    assert controller.send(row).count == controller.send(row).count == 1
+    assert controller.send(base.format(2, 45, "pending", 43)).rc
+    assert controller.send(base.format(2, 45, "pending", 45)).count == 2
+    assert controller.send(base.format(3, 46, "stable", 45)).count == 3
+    assert controller.send(base.format(4, 45, "pending", 45)).rc
+    assert controller.send(base.format(4, 47, "pending", 45)).rc
+    assert controller.send(base.format(4, 48, "stable", 45)).count == 3
+
+
+def test_inconsistent_cursor_cannot_certify_catchup(task):
+    reports = task.ctx.sop_planner.reports
+    token = "1234567890abcdef"
+    reports.stopped(token, step=50, samples=589, batch=12)
+    reports.execution("replace", token, 24, first=25)
+    assert reports.last.high_water is None
+    assert reports.last.performance == "pending"
+    assert reports.last.result == "resumed"

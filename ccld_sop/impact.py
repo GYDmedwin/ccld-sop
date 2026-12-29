@@ -19,6 +19,8 @@ class OperationUpdate:
     loss_bp: int | None = None
     rail: int | None = None  # logical source rail, not a physical fault diagnosis
     check: str | None = None
+    high_water: int | None = None  # last effective step of a fixed-work group
+    previous: str | None = None  # the specific earlier impact this action addresses
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,3 +37,4 @@ class AssistanceUpdate:
     reason: str  # reuse the job's existing follow-up / HOLD reason
     common: int | None
     request: str | None  # link to the in-flight handoff when one exists
+    progress: str = "unconfirmed"  # optional on the original wire format

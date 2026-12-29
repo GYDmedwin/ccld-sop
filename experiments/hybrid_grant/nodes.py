@@ -37,6 +37,10 @@ def put(path, **row):
         )
 
 
+class PortUnavailable(RuntimeError):
+    """A positive link-state observation, distinct from a probe I/O error."""
+
+
 def probe():
     # No changes to the devices. Verify the whole physical host, independent
     # of the virtual GRES accounting. Avoid starting a GPU health workload.
@@ -65,6 +69,8 @@ def probe():
             s: (p / s).read_text().strip()
             for s in ("state", "rate", "link_layer", "lid")
         }
+        if ports[i]["state"] == "1: DOWN":
+            raise PortUnavailable(f"shca_{i}:1")
         assert ports[i]["state"] == "4: ACTIVE" and int(ports[i]["lid"], 0) > 0
     return dict(
         status=quiet,
@@ -159,7 +165,10 @@ def worker():
             assert cmd["host"] == HOSTS[k] and cmd["index"] == index
             kind = cmd["op"]
             if kind == "probe":
-                reply = dict(reading=probe(), ticket=cmd["ticket"])
+                try:
+                    reply = dict(reading=probe(), ticket=cmd["ticket"])
+                except PortUnavailable as exc:
+                    reply = dict(failed_port=str(exc), ticket=cmd["ticket"])
             elif kind == "train":
                 reply = train(k, cmd)
             elif kind == "end":

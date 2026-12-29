@@ -76,6 +76,19 @@ class JobCheck:
                 and q.revision <= self.current.revision
             ):
                 return
+            if q.host and q.case.startswith("device-"):
+                # A historical finding is a site restriction on reuse. It is
+                # not evidence that this Job lost a worker or a whole node.
+                ticket = q.case[7:]
+                targets = s.port.restriction(q.host, ticket)
+                if not targets:
+                    return
+                if q.host not in p.reviews or p.reviews[q.host]["status"] == "NORMAL":
+                    p.reviews[q.host] = dict(
+                        ticket=ticket, component=True, status="inspect_on_return",
+                        targets=targets, finding=targets[0],
+                    )
+                p.refresh = p.dirty = True
             self.current, self.before, self.last = q, facts.common_update, None
         if not q.host or (self.last and self.last["progress"] != "unconfirmed"):
             return

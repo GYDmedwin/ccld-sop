@@ -248,7 +248,18 @@ def run(stack, trial):
 
     collector = launch("rolling", sock, "serve", "0", sock)
     rank = int(env["NODE_RANK"])
-    inbox = Inbox(root, "mixed")
+    route_wait = time.sleep
+    planner = None
+    if not rank and not resume and not stream:
+        from adapters.reroute import listen
+        from live import manager, Step
+
+        m = manager(root, Step([]))
+        planner = m.ctx.sop_planner
+        inbox = planner.inbox
+        route_wait = stack.enter_context(listen(planner))
+    else:
+        inbox = Inbox(root, "mixed")
     relay = NodeRelay(root, "mixed") if rank else None
     from boundary import BoundaryHealth
 
@@ -429,7 +440,13 @@ def run(stack, trial):
         inbox.poll(bus)
         while (event := bus.get_event_nowait()) is not None:
             inbox.receive(event)
-        status = inbox.poll_transport()
+            planner.handle(event)
+        if os.environ.get("SOP_GATE_TRIAL") and not planner.view.exits:
+            planner.evaluate()
+            planner.publish()
+            status = planner.last_health or {}
+        else:
+            status = inbox.poll_transport()
         if previous != status:
             previous = status
             inbox.save()
@@ -475,7 +492,7 @@ def run(stack, trial):
         tick()
         if time.monotonic() > deadline:
             raise TimeoutError("training")
-        time.sleep(0.055)
+        route_wait(0.055)
     time.sleep(0.2)
     collector.terminate()
     cr = collector.wait(12)

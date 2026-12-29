@@ -1,0 +1,361 @@
+diff --git a/adapters/coordination.py b/adapters/coordination.py
+index d39f637..53357c3 100644
+--- a/adapters/coordination.py
++++ b/adapters/coordination.py
+@@ -215,6 +215,21 @@ class Coordination:
+             except Exception as error:
+                 self.record("quote_failed", error=type(error).__name__)
+         if window != self.last_window:
++            # Drain an old reply first. This test only suppresses a *new* ASK.
++            # Do not consume the window, as a new estimate can change the answer.
++            if "stay_s" in report and self.profile:
++                from .performance import handover, initialization
++
++                inbox = self.planner.inbox
++                init = None
++                if not getattr(self, "elastic_return", None) and "pause_s" not in self.profile:
++                    obs = getattr(inbox, "_transport_health", None)
++                    init = initialization(getattr(inbox, "start", None),
++                                          getattr(obs, "layouts", {}).get(0))
++                timing = handover({**self.profile, **binding}, init)
++                if timing and report["stay_s"] <= timing.typical:
++                    report.update(pause_s=timing.typical, handover=asdict(timing))
++                    return None
+             request = Request(
+                 self.job_id,
+                 **binding,
+diff --git a/adapters/flight.py b/adapters/flight.py
+index 36818fb..47a49c7 100644
+--- a/adapters/flight.py
++++ b/adapters/flight.py
+@@ -1,4 +1,4 @@
+-"""Check the one authorized in-flight retry against both transport endpoints."""
++"""Verify successive independent in-flight retries against both endpoints."""
+ 
+ from cluster_manager.runtime.balanced_health import BalancedHealth
+ 
+@@ -8,24 +8,62 @@ class FlightHealth(BalancedHealth):
+         super().__init__()
+         self.legacy = legacy
+         self.expected = None
++        self.grants = {}
++        self.confirmed = None
+ 
+     def expect_replay(self, cid, seq, src, dst, request):
++        if cid in self.grants:
++            self.invalid = True
++            return
+         self.expected = (cid, seq, src, dst, request)
++        self.grants[cid] = self.expected
++
++    @classmethod
++    def from_command(cls, planner):
++        from adapters.reroute import commands
++
++        observer = cls()
++        with (planner.root / "reroute.jsonl").open() as stream:
++            for row in commands(stream, planner.inbox):
++                if row["action"] == "WAIT":
++                    continue
++                r = row["report"]
++                if row["action"] != "REPLAY" or r.get("kind") != "inflight":
++                    raise ValueError("unbound replay")
++                observer.expect_replay(
++                    r["cid"], r["seq"], r["src"], r["dst"], row["request"]
++                )
++        return observer
+ 
+     def assess(self, view):
+         status = super().assess(view)
+-        if self.legacy:
+-            return status
+         repairs = status.get("repairs") or []
+-        if not self.expected and not repairs:
++        if self.legacy or (not self.grants and not repairs):
+             return status
+-        if self.expected and status.get("transport") == "frames_repaired" and len(repairs) == 1:
+-            f = repairs[0]
+-            cid, seq, src, dst, request = self.expected
+-            if (f["connection"], f["sequence"], f["src"], f["dst"]) == (cid, seq, src, dst) and all(
+-                self.frames[cid, seq][event].get("request") == request
+-                for event in ("replay", "acked", "delivered")
++        bad = dict(transport="unconfirmed", performance="insufficient")
++        if status.get("transport") != "frames_repaired" or len(repairs) != len(
++            self.grants
++        ):
++            return bad
++        steps = {}
++        for f in repairs:
++            cid, seq = f["connection"], f["sequence"]
++            grant = self.grants.get(cid)
++            if (
++                not grant
++                or grant[:4] != (cid, seq, f["src"], f["dst"])
++                or not all(
++                    self.frames[cid, seq][k].get("request") == grant[4]
++                    for k in ("replay", "acked", "delivered")
++                )
+             ):
+-                status["reroute_request"] = request
+-                return status
+-        return dict(transport="unconfirmed", performance="insufficient")
++                return bad
++            steps[cid] = f["step"]
++            f["request"] = grant[4]
++        order = [steps[c] for c in self.grants]
++        if any(b <= a for a, b in zip(order, order[1:])):
++            return bad
++        status["reroute_request"] = next(reversed(self.grants.values()))[4]
++        self.confirmed = status["reroute_request"]
++        self.expected = None
++        return status
+diff --git a/adapters/impact.py b/adapters/impact.py
+index 226b71c..98acdce 100644
+--- a/adapters/impact.py
++++ b/adapters/impact.py
+@@ -19,9 +19,11 @@ class JobReports(JobOutbox):
+         if health.get("transport") == "frames_repaired" and health.get("repairs"):
+             # Coalesce connections within a step. A delayed batch may contain
+             # more than one switch. Only the last one has comparable windows.
+-            switches = {}
++            switches, requests = {}, {}
+             for item in health["repairs"]:
+                 switches.setdefault(item["step"], set()).add(item.get("primary"))
++                if item.get("request"):
++                    requests[item["step"]] = item["request"]
+             latest = max(switches)
+             for basis, rails in sorted(switches.items()):
+                 rail = next(iter(rails)) if len(rails) == 1 else None
+@@ -30,7 +32,7 @@ class JobReports(JobOutbox):
+                     rail,
+                     facts,
+                     follow_up,
+-                    health if basis == latest else {},
++                    health if basis == latest else dict(reroute_request=requests.get(basis)),
+                     review,
+                 )
+         elif (
+diff --git a/metastack/capacity.inc b/metastack/capacity.inc
+index 7e4d8b1..a0cc5ca 100644
+--- a/metastack/capacity.inc
++++ b/metastack/capacity.inc
+@@ -38,7 +38,8 @@ static int _capacity(job_record_t *j, const char *msg)
+         for (int i=0; i<node_record_count; i++) {
+             node_record_t *n = node_record_table_ptr[i];
+             if (!_sop_idle(n) || !bit_test(j->part_ptr->node_bitmap, i)) continue;
+-            if (sop.health[i] == SOP_READY && _public_unit(n) && ++ready > ahead && _eligible(n,j->job_id,0)) {
++            if (sop.health[i] == SOP_READY && _public_unit(n) && ++ready > ahead &&
++                _eligible(n,j->job_id,0) && _preserves_cover(n)) {
+                 best = n;
+                 due = now;
+                 break;
+diff --git a/metastack/joint.inc b/metastack/joint.inc
+index 4db0454..c7580ef 100644
+--- a/metastack/joint.inc
++++ b/metastack/joint.inc
+@@ -204,9 +204,9 @@ static void _match_minimum(uint64_t now)
+         unsigned tier=0;
+         for (unsigned i=0;i<sop.count;i++) {
+             sop_req_t *r=sop.queue+i;
+-            if (!r->minimum || r->stage!=SOP_WAIT || !_eligible(n,r->jid,1)) continue;
++            if (!r->minimum || r->stage!=SOP_WAIT) continue;
+             job_record_t *j=find_job_record(r->jid);
+-            if (!j || !j->part_ptr || !bit_test(j->part_ptr->node_bitmap,k)) continue;
++            if (!_can_back(j,n)) continue;
+             if (!best || _sop_tier(j)>tier) {
+                 best=r;
+                 tier=_sop_tier(j);
+@@ -234,7 +234,8 @@ static bool _moves_fit(sop_req_t **moves,unsigned count,unsigned ready)
+             job_record_t *j=find_job_record(moves[i]->jid);
+             if (!j || !j->part_ptr || !bit_test(j->part_ptr->node_bitmap,k)) break;
+         }
+-        if (i==count && !_ordinary(n,&work,0) && ++common==count) return true;
++        if (i==count && !_ordinary(n,&work,0) && _preserves_cover(n) &&
++            ++common==count) return true;
+     }
+     return false;
+ }
+@@ -267,6 +268,9 @@ static void _joint_dispatch(uint64_t now)
+         if (protected_slot && (ready!=1 || !_gp_mode("adaptive") ||
+             !sop.window_ms || sop.fixed || !pressure.count)) continue;
+         if (sop.health[k]!=SOP_READY || !_sop_idle(n)) continue;
++        /* The final-unit ETA exception above has its own eligibility test.
++         * With nominal surplus, never spend a protected job's only option. */
++        if (public_slot && !protected_slot && !_preserves_cover(n)) continue;
+         unsigned ordinary,best=0,tier=0,contenders=0;
+         sop_req_t *choice=NULL,*candidates[SOP_LIMIT];
+         job_record_t *b=_ordinary(n,&ordinary,loan && loan->spare!=n?loan->consent:0);
+diff --git a/metastack/standby.inc b/metastack/standby.inc
+index ab06e38..bf868c1 100644
+--- a/metastack/standby.inc
++++ b/metastack/standby.inc
+@@ -141,6 +141,35 @@ static int _register_owner(job_record_t *j,const char *body,bool renew)
+ /* No match if physical cover is absent or a hard request is waiting.
+  * An unclaimed YIELD never removes the owner's right of local use. */
+ static bool _public_unit(node_record_t *);
++/* Use the same partition and authorization checks as a real minimum.
++ * Count alternatives only up to the existing guard, never forecast nodes. */
++static bool _can_back(job_record_t *j,node_record_t *n)
++{
++    return j && j->part_ptr && j->part_ptr->node_bitmap &&
++        bit_test(j->part_ptr->node_bitmap,n->index) && _eligible(n,j->job_id,1);
++}
++static bool _has_cover(job_record_t *j,node_record_t *exclude,unsigned goal)
++{
++    if (!goal) return true;
++    for (int k=0;k<node_record_count;k++) {
++        node_record_t *n=node_record_table_ptr[k];
++        if (n!=exclude && sop.health[k]==SOP_READY && _sop_idle(n) &&
++            _public_unit(n) && _can_back(j,n) && !--goal) return true;
++    }
++    return false;
++}
++static bool _preserves_cover(node_record_t *n)
++{
++    if (!sop.guard) return true;
++    for (unsigned i=0;i<registrations_n;i++) {
++        standby_t *p=registrations+i;
++        if (p->retired || !p->rigid) continue;
++        job_record_t *j=find_job_record(p->owner);
++        if (!j || !IS_JOB_RUNNING(j) || _private(p,j) || !_can_back(j,n)) continue;
++        if (!_has_cover(j,n,sop.guard)) return false;
++    }
++    return true;
++}
+ static job_record_t *_borrow_candidate(standby_t *p)
+ {
+     job_record_t *owner=find_job_record(p->owner);
+@@ -152,7 +181,8 @@ static job_record_t *_borrow_candidate(standby_t *p)
+     for (int i=0;i<node_record_count;i++)
+         if (sop.health[i]==SOP_READY && _sop_idle(node_record_table_ptr[i]) &&
+             _public_unit(node_record_table_ptr[i])) cover++;
+-    if (!cover || cover>sop.guard) return NULL;
++    if (!cover || cover>sop.guard ||
++        (p->rigid && !_has_cover(owner,NULL,_standby_floor(p)))) return NULL;
+     if (_gp_mode("adaptive") && ((!sop.fixed && !pressure.count) || cover<_standby_floor(p)))
+         return NULL;
+     job_record_t *b=_ordinary(p->spare,&work,0);
+diff --git a/adapters/performance.py b/adapters/performance.py
+index 38fd4fb..ba370a4 100644
+--- a/adapters/performance.py
++++ b/adapters/performance.py
+@@ -162,7 +162,7 @@ def consider(planner, facts, health, plan, now):
+             if offer and "quote_id" in offer:
+                 report["quote_id"] = offer["quote_id"]
+         if not offer:
+-            return keep("no_offer")
++            return keep("too_late" if "handover" in report else "no_offer")
+         if any(
+             type(offer[k]) is not type(value) or offer[k] != value
+             for k, value in binding.items()
+diff --git a/adapters/reroute.py b/adapters/reroute.py
+index d151ae8..33d3af3 100644
+--- a/adapters/reroute.py
++++ b/adapters/reroute.py
+@@ -1,6 +1,7 @@
+ """One local request from the control-group leader to the job supervisor."""
+ 
+ from contextlib import contextmanager
++import fcntl
+ import json
+ import os
+ import select
+@@ -141,8 +142,50 @@ def listen(planner):
+             path.unlink(missing_ok=True)
+ 
+ 
++def commands(stream, inbox):
++    """Only grants on this exact execution can be replayed into an observer."""
++    rows = []
++    for line in stream:
++        row = _decode(line.encode())
++        report = row["report"]
++        if (report["job"] != inbox.job or row["request"] != request_id(report)
++                or any(report[k] != v for k, v in inbox.binding.items())
++                or row["action"] not in ("WAIT", "REROUTE", "REPLAY")):
++            raise ValueError("unbound communication command")
++        rows.append(row)
++    if not rows:
++        raise ValueError("missing communication command")
++    return rows
++
++
++def _independent(planner, rows, reply, report):
++    if any(row["request"] == reply["request"] for row in rows):
++        return False
++    grants = [r for r in rows if r["action"] != "WAIT"]
++    if not grants:
++        return True
++    # A new command must follow both verified delivery and common progress.
++    # The log alone cannot prove that the old executor actually ran.
++    last = grants[-1]["request"]
++    progress = planner.reports.last
++    observer = planner.inbox._transport_health
++    # A new receive error can arrive before its own command. It does not
++    # invalidate an independently completed operation on another connection.
++    if (not progress or progress.operation != last[:16] or progress.result != "resumed"
++            or getattr(observer, "confirmed", None) != last or observer.invalid):
++        return False
++    # The private transport can switch each connection only once.
++    if report.get("kind") == "inflight":
++        return all(r["action"] == "REPLAY" and r["report"]["cid"] != report["cid"]
++                   for r in grants)
++    targets = {tuple(sorted(pair)) for pair in reply.get("pairs", ())}
++    return all(r["action"] == "REROUTE" and r["report"]["after"] < report["after"]
++               and not any(tuple(sorted(pair)) in targets for pair in r["pairs"])
++               for r in grants)
++
++
+ def evaluate(planner, report):
+-    """One outstanding intervention at this single-switch, fixed-layout executor."""
++    """One outstanding intervention per execution, one switch per connection."""
+     from ccld_sop.reroute import decide_reroute, decide_replay
+ 
+     start = time.monotonic_ns()
+@@ -176,25 +219,29 @@ def evaluate(planner, report):
+         "missing_safe_path",
+     ):
+         return reply
+-    # Persist before sending. Exclusive creation also fences a restarted manager.
++    # Serialize check and append, including after a Job restart. A damaged
++    # journal, a competing writer or an unconfirmed action grants nothing.
+     path = planner.root / "reroute.jsonl"
++    refused = dict(action="WAIT", pairs=[], reason="already_handled", request=reply["request"])
+     try:
+-        with path.open("x") as out:
+-            print(
+-                json.dumps(
+-                    dict(
+-                        **reply,
+-                        report=report,
+-                        planner_pid=os.getpid(),
+-                        progress=(planner.view.steps.updated if planner.view.steps else None),
+-                        received_ns=start,
+-                        decided_ns=time.monotonic_ns()
+-                    )
+-                ),
+-                file=out,
+-            )
+-    except FileExistsError:
+-        return dict(action="WAIT", pairs=[], reason="already_handled", request=reply["request"])
++        try:
++            stream, fresh = path.open("x+"), True
++        except FileExistsError:
++            stream, fresh = path.open("r+"), False
++        with stream as out:
++            fcntl.flock(out, fcntl.LOCK_EX | fcntl.LOCK_NB)
++            if not fresh and not _independent(
++                planner, commands(out, planner.inbox), reply, report
++            ):
++                return refused
++            out.seek(0, os.SEEK_END)
++            print(json.dumps(dict(
++                **reply, report=report, planner_pid=os.getpid(),
++                progress=(planner.view.steps.updated if planner.view.steps else None),
++                received_ns=start, decided_ns=time.monotonic_ns(),
++            )), file=out, flush=True)
++    except (KeyError, OSError, TypeError, ValueError):
++        return refused
+     if reply["action"] == "REPLAY":
+         planner.inbox._transport_health.expect_replay(
+             report["cid"], report["seq"], report["src"], report["dst"], reply["request"]

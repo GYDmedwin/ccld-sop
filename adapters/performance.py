@@ -1,9 +1,10 @@
-"""Optional one-host replacement after verified in-place communication repair."""
+"""Optional one-host replacement for an actively training job."""
 
 from dataclasses import asdict, replace
 import json
 
 from ccld_sop.benefit import Rates, compare, estimate, estimate_pause, Pause
+from ccld_sop.elastic import ElasticPlan
 from ccld_sop.policy import Action, Plan, decide
 
 
@@ -17,8 +18,13 @@ def measure(inbox, health):
     seqs = {row["seq"] for row in obs.layouts.values()}
     (seq,) = seqs
     rows = obs.updates[0]
-    batch = rows[1]["samples"]
-    # Fixed-shape first attempt. Do not project skipped updates as useful work.
+    # The first receipt in a restored generation has a cumulative sample
+    # counter. Keep the absolute step throughout pricing and replay.
+    first = (getattr(steps, "base", None) or 0) + 1
+    counter = rows[first]["samples"]
+    if type(counter) is not int or counter % first:
+        raise ValueError("nonuniform progress")
+    batch = counter // first
     if (
         type(seq) is not int
         or seq <= 0
@@ -96,10 +102,14 @@ def handover(offer, init_s):
 
 def consider(planner, facts, health, plan, now):
     """No forecast, no scope, or no authorized handover leaves the job running."""
-    if (
-        plan.action != Action.CONTINUE
-        or health.get("transport") != "frames_repaired"
-        or health.get("performance") != "observed"
+    capacity = getattr(planner, "capacity", None)
+    grow = getattr(capacity, "elastic_return", None)
+    if plan.action != Action.CONTINUE or (
+        grow is None
+        and (
+            health.get("transport") != "frames_repaired"
+            or health.get("performance") != "observed"
+        )
     ):
         return plan, None
 
@@ -109,7 +119,15 @@ def consider(planner, facts, health, plan, now):
         return plan, dict(report, verdict=reason)
 
     try:
-        rates, seq, unit, window = measure(planner.inbox, health)
+        if grow is None:
+            rates, seq, unit, window = measure(planner.inbox, health)
+        else:
+            if not grow.warm(planner.view):
+                return keep("waiting_for_window")
+            rates, seq, unit, window, forecast = grow.measure(
+                planner.inbox, capacity.durations
+            )
+            report["basis"] = "original_layout"
         report.update(rates=asdict(rates), window=list(window), tokens_per_update=unit)
         if rates.current >= rates.before:
             return keep("no_training_loss")
@@ -125,7 +143,11 @@ def consider(planner, facts, health, plan, now):
         path = planner.root / "switch-offer.json"
         dual = getattr(getattr(planner, "capacity", None), "dual", False) is True
         # Only a fresh delivery from the bidding session can authorize a move.
-        offer = json.loads(path.read_text()) if not dual and path.is_file() else {}
+        offer = (
+            json.loads(path.read_text())
+            if not grow and not dual and path.is_file()
+            else {}
+        )
         binding = dict(
             planner.inbox.binding,
             job=planner.manager.job_name,
@@ -140,7 +162,7 @@ def consider(planner, facts, health, plan, now):
             if offer and "quote_id" in offer:
                 report["quote_id"] = offer["quote_id"]
         if not offer:
-            return keep("no_offer")
+            return keep("too_late" if "handover" in report else "no_offer")
         if any(
             type(offer[k]) is not type(value) or offer[k] != value
             for k, value in binding.items()
@@ -148,14 +170,19 @@ def consider(planner, facts, health, plan, now):
             return keep("stale_offer")
 
         wait = offer["ready_in_s"]
-        init_s = initialization(
-            planner.inbox.start, planner.inbox._transport_health.layouts[0]
+        init_s = (
+            None
+            if grow
+            else initialization(
+                planner.inbox.start, planner.inbox._transport_health.layouts[0]
+            )
         )
         timing = handover(offer, init_s)
         if timing is None:
             return keep("no_handover_history")
         pause = timing.typical
-        forecast = estimate(rates.before, history(offer))
+        if grow is None:
+            forecast = estimate(rates.before, history(offer))
         ckpt = planner.view.candidate()
         if ckpt is None or ckpt > facts.common_update:
             return keep("no_checkpoint_candidate")
@@ -193,7 +220,11 @@ def consider(planner, facts, health, plan, now):
 
         # Affected pairs alone cannot distinguish which endpoint to replace.
         source, target = offer.get("bottleneck_host"), offer.get("candidate")
-        endpoints = {facts.hosts[r] for pair in health["affected_dp"] for r in pair}
+        endpoints = (
+            {grow.source}
+            if grow
+            else {facts.hosts[r] for pair in health["affected_dp"] for r in pair}
+        )
         if source not in endpoints:
             return keep("unverified_bottleneck")
         if "quote_id" in report:
@@ -223,6 +254,16 @@ def consider(planner, facts, health, plan, now):
             or target in inventory.unavailable
         ):
             return keep("no_usable_grant")
+        if grow:
+            mapping, command, _ = grow.partition(planner, target, ckpt)
+            return ElasticPlan(
+                Action.REPLACE,
+                "earlier_completion",
+                mapping,
+                "whole_job",
+                ckpt,
+                partition=command,
+            ), dict(report, verdict="replace")
         mapping = tuple(target if h == source else h for h in facts.hosts)
         return Plan(
             Action.REPLACE, "earlier_completion", mapping, "whole_job", ckpt

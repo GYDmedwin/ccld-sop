@@ -3,6 +3,7 @@
 import checkpoint
 from cluster_manager.runtime.step_receipt import report_step
 from adapters.hardware import gpu_address
+from adapters.route_worker import execute
 import ctypes
 import hashlib
 
@@ -48,13 +49,13 @@ class LocalRMSNorm(torch.nn.RMSNorm):
         self.weight.sequence_parallel = config.sequence_parallel
 
 
-def build_model():
+def build_model(tp=4, width=WIDTH, max_length=SEQ):
     config = TransformerConfig(
         num_layers=LAYERS,
-        hidden_size=WIDTH,
+        hidden_size=width,
         num_attention_heads=HEADS,
-        ffn_hidden_size=4 * WIDTH,
-        tensor_model_parallel_size=4,
+        ffn_hidden_size=4 * width,
+        tensor_model_parallel_size=tp,
         pipeline_model_parallel_size=PP,
         sequence_parallel=False,
         normalization="RMSNorm",
@@ -79,7 +80,7 @@ def build_model():
         config,
         block,
         vocab_size=VOCAB,
-        max_sequence_length=SEQ,
+        max_sequence_length=max_length,
         pre_process=mpu.is_pipeline_first_stage(),
         post_process=mpu.is_pipeline_last_stage(),
         share_embeddings_and_output_weights=False,
@@ -267,7 +268,11 @@ def training(rank, device, control):
             ids = torch.randint(VOCAB, (1, SEQ + 1), generator=rng, device=device)
             batches.append((ids[:, :-1].contiguous(), ids[:, 1:].contiguous()))
         torch.cuda.synchronize(device)
-        if step == 41:
+        if step == 41 and not resume and os.getenv("SOP_INFLIGHT") == "1" and os.getenv("SOP_GATE_TRIAL"):
+            # Arm a private transfer, without a boundary barrier or a job RPC.
+            ctypes.CDLL(os.environ["NCCL_NET_PLUGIN"]).arm_private_qp()
+        elif step == 41 and not resume:
+            start_boundary = time.monotonic_ns()
             dist.barrier(group=control)
             plugin = ctypes.CDLL(os.environ["NCCL_NET_PLUGIN"])
             # Only ranks on the second host have a rail selected for injection.
@@ -275,16 +280,10 @@ def training(rank, device, control):
             if fire:
                 assert plugin.private_boundary(1) == 2
             dist.barrier(group=control)
-            state = plugin.private_boundary(0)
-            assert state in (0, 2)
-            peer = [None] * 16
-            dist.all_gather_object(peer, state, group=control)
-            affected = [i for i, v in enumerate(peer) if v]
-            assert len(affected) == 2 and all(i >= 8 for i in affected)
-            if state or peer[rank ^ 8]:
-                assert plugin.private_boundary(2) == state
-            mark("boundary", qp_errors=state)
-            dist.barrier(group=control)
+            peer, = (r for r in layouts["dp"] if r != rank)
+            if not execute(plugin, control, root, rank, peer, step - 1, start_boundary, mark):
+                mark("held", step=step - 1)
+                break
         start = time.monotonic_ns()
         losses = schedule(
             forward_step_func=step_forward,
@@ -314,7 +313,7 @@ def training(rank, device, control):
                     f"[{datetime.now()}] iteration {step}/{total} | consumed samples: {consumed} | elapsed time per iteration (ms): {ms:.4f} | lm loss: {loss:.8f} | number of skipped iterations: 0 |",
                     file=output,
                 )
-        if step == 89:
+        if step == 89 and not os.environ.get("SOP_GATE_TRIAL"):
             hashes = checkpoint.fingerprint(model, optimizer)
             all_hash = [None] * 16
             dist.all_gather_object(all_hash, hashes, group=control)

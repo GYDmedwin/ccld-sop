@@ -28,15 +28,24 @@ def read_assistance(site, scope):
         return None
     if not token.startswith("SOP3:HELP:"):
         raise ValueError("unavailable operator record")
-    run, generation, revision, stamp, ticket, state, reason, common, request = token[
-        10:
-    ].split("/")
-    if (run, int(generation)) != (attempt, epoch) or state not in ("open", "withdrawn"):
+    return parse_help(job, token, scope)
+
+
+def parse_help(job, token, scope=None):
+    run, generation, revision, stamp, ticket, state, reason, common, request, *extra = (
+        token[10:].split("/")
+    )
+    if scope is not None and (job, run, int(generation)) != scope:
+        raise ValueError("recheck job generation")
+    if extra not in ([], ["advanced"], ["interrupted"]) or state not in (
+        "open",
+        "withdrawn",
+    ):
         raise ValueError("recheck job generation")
     return AssistanceUpdate(
         job,
         run,
-        epoch,
+        int(generation),
         int(revision),
         int(stamp),
         ticket,
@@ -44,6 +53,7 @@ def read_assistance(site, scope):
         reason,
         None if common == "-" else int(common),
         None if request == "-" else request,
+        extra[0] if extra else "unconfirmed",
     )
 
 

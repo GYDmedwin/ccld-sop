@@ -1,13 +1,18 @@
 """CM extension for a running task that can complete without a grant."""
 
+from copy import deepcopy
 from dataclasses import asdict
 import secrets
+import subprocess
 
 from ccld_sop.capacity import Request
 from ccld_sop.opportunity import SharedCapacity, Work
 from ccld_sop.policy import Action, Plan
 from .coordination import Coordination
 from .checkpoints import claim, distinct
+
+
+_UNUSED = object()
 
 
 class Sharing(Coordination):
@@ -20,7 +25,28 @@ class Sharing(Coordination):
         self.grant = None
         self.approval = None
 
-    receiving = None
+    receiving = lost_reply = None
+    lookup = lookup_key = None
+    elastic_return = None
+
+    def bind_return(self, layout, durations):
+        """Attach a new live group, without inheriting a previous request."""
+        if (not self.checkpoints or self.planner.executor or self.move or self.activated
+            or self.elastic_return or not self.dual
+            or self.profile.get("bottleneck_host") != layout.source
+            or self.planner.inbox.binding != dict(attempt=layout.attempt, epoch=layout.epoch)):
+            raise ValueError("unbound return layout")
+        self.elastic_return = layout
+        self.durations = durations
+
+    def _authorized_target(self, approval):
+        target = self.grant["new_host"]
+        if self.elastic_return:
+            hosts, command, _ = self.elastic_return.partition(self.planner, target, approval["from_step"])
+            return list(hosts) == approval["target"] and command == approval.get("partition")
+        return "partition" not in approval and approval["target"] == [
+            target if h == self.source else h for h in approval["original"]
+        ]
 
     def price_delay(self, quote):
         # A valid unknown ETA can still be priced conditionally at dispatch.
@@ -30,6 +56,33 @@ class Sharing(Coordination):
             return 0
         return quote.ready_in_s
 
+    @staticmethod
+    def _evidence_key(benefit):
+        b = benefit or {}
+        return (b.get("window") or [None])[-1], b.get("from_step"), b.get("verdict")
+
+    def _read_original(self, request, lost):
+        receipt = self.port.lookup_delivery(request)
+        if receipt is None and lost:
+            # A missing reply can also hide a declined grant. Verify the
+            # original retained set before retiring the request locally.
+            confirm = getattr(self.port, "confirm_unused", None)
+            if confirm and confirm(request.request_id, request.retained) is True:
+                return _UNUSED
+        return receipt
+
+    def _check_delivery(self, benefit):
+        # Reuse the events that normally refresh or withdraw a bid. Never
+        # repeat the claim, renew the lease or poll once per training step.
+        key = self._evidence_key(benefit)
+        if (
+            self.lookup is None
+            and key != self.lookup_key
+            and getattr(self.port, "supports_delivery_lookup", False) is True
+        ):
+            self.lookup_key = key
+            self.lookup = self.queue.submit(self._read_original, self.move, self.lost_reply is not None)
+
     def poll(self):
         if self.hold or self.activated:
             return
@@ -38,16 +91,62 @@ class Sharing(Coordination):
         if self.receiving is not None:
             # Do not race a native claim with a refresh or cancellation.
             # The planner keeps consuming evidence until the receipt arrives.
-            if self.receiving.done():
-                receipt = self.receiving.result()
+            if self.lookup is not None and self.lookup.done():
+                lookup, self.lookup = self.lookup, None
+                try:
+                    receipt = lookup.result()
+                except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                    # An unavailable second read does not cancel a live claim.
+                    self.record(
+                        "lookup_failed",
+                        request=self.move.request_id,
+                        error=type(exc).__name__,
+                    )
+                else:
+                    if receipt is not None:
+                        if self.lost_reply is not None and receipt is _UNUSED:
+                            self.record("cancel", request=self.move.request_id, reason="verified_unused")
+                            self.receiving = self.lost_reply = None
+                            self.move = self.stage = self.source = self.priced = None
+                            return
+                        if (
+                            not isinstance(receipt, dict)
+                            or receipt.get("status") != "DELIVERED"
+                        ):
+                            raise ValueError("unverified lookup")
+                        self._receive(receipt, checked=True)
+                        return
+            if self.receiving.done() and self.receiving is not self.lost_reply:
+                try:
+                    receipt = self.receiving.result()
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    if getattr(self.port, "supports_delivery_lookup", False) is not True:
+                        raise
+                    # The RPC may already have committed. Keep the same claim
+                    # outstanding and use the normal read-only evidence path.
+                    self.lost_reply = self.receiving
+                    self.record("delivery_lost", request=self.move.request_id,
+                                error=type(exc).__name__)
+                    if self.lookup is None:
+                        self.lookup = self.queue.submit(self._read_original, self.move, self.lost_reply is not None)
+                    return
                 self._receive(receipt)
             return
         if not self.grant:
             self.stage = self.port.status(self.move)
 
-    def _receive(self, receipt):
-        if not isinstance(receipt, dict) or receipt.get("request") != self.move.request_id:
+    def _receive(self, receipt, *, checked=False):
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("request") != self.move.request_id
+        ):
             raise ValueError("missing or foreign delivery")
+        # The first confirmed receipt wins. Neither future executes any
+        # handover itself, so a late duplicate cannot activate a second time.
+        if self.lookup is not None:
+            self.lookup.cancel()
+            self.lookup = None
+        self.lost_reply = None
         if receipt.get("status") == "NO_CAPACITY":
             self.receiving = None
             self.cancel("offer_expired")
@@ -67,7 +166,9 @@ class Sharing(Coordination):
         self.receiving = None
         self.grant = receipt
         self.planner.refresh = True
-        self.record("move_delivery", receipt=receipt)
+        self.record(
+            "move_delivery", receipt=receipt, **({"checked": True} if checked else {})
+        )
 
     def ask(self, facts, report):
         if not self.move:
@@ -118,6 +219,7 @@ class Sharing(Coordination):
         if self.receiving is not None:
             # A second failure may make a restart feasible before an earlier
             # optional delivery returns. Do not start it on unknown placement.
+            self._check_delivery(benefit)
             if changing:
                 return Plan(Action.WAIT, "pending_delivery")
             return
@@ -133,6 +235,7 @@ class Sharing(Coordination):
                     "abandon",
                     request=self.move.request_id,
                     reason=plan.reason,
+                    **({"benefit": benefit} if self.elastic_return else {}),
                     kept=self.port.release(
                         self.move, self.grant["new_host"], list(self.move.retained)
                     ),
@@ -156,6 +259,8 @@ class Sharing(Coordination):
                     target=list(plan.target),
                     from_step=plan.from_step,
                 )
+                if self.elastic_return:
+                    self.approval["partition"] = deepcopy(plan.partition)
                 self.record("approved", request=self.move.request_id, benefit=benefit)
             return
         p = self.planner
@@ -180,6 +285,7 @@ class Sharing(Coordination):
                 return super().evaluate(facts, plan, benefit)
             if self.stage == "OFFER":
                 if getattr(self.port, "async_readback", False) is True:
+                    self.lookup_key = self._evidence_key(benefit)
                     self.receiving = self.queue.submit(self.port.readback)
                 else:
                     self._receive(self.port.readback())
@@ -233,11 +339,7 @@ class Sharing(Coordination):
             or approval["reason"] != "earlier_completion"
             or distinct(approval["original"]) != req.retained
             or self.source not in req.retained
-            or approval["target"]
-            != [
-                self.grant["new_host"] if h == self.source else h
-                for h in approval["original"]
-            ]
+            or not self._authorized_target(approval)
             or sorted([*distinct(approval["target"]), self.source])
             != sorted(self.grant["allocation"])
             or (
@@ -273,6 +375,8 @@ class Sharing(Coordination):
             hosts=target,
             checkpoint=plan["from_step"],
         )
+        if self.elastic_return:
+            activation["partition"] = plan["partition"]
         self.record("activate", plan=activation)
         if self.checkpoints:
             proof = self.checkpoints.run(activation, req, self.grant["allocation"])
@@ -284,7 +388,7 @@ class Sharing(Coordination):
         ack = dict(
             request=req.request_id,
             mode="replace",
-            failed=plan["original"].index(self.source),
+            failed=target.index(self.grant["new_host"]),
             rank_to_host={str(i): h for i, h in enumerate(target)},
         )
         self.record("verified", reply=self.port.acknowledge(ack))

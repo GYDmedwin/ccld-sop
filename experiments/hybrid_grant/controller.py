@@ -88,8 +88,9 @@ class Client:
     def report_assistance(self, row):
         return self._rpc("assistance", asdict(row))
 
-    def refer(self, name, owned, ticket):
-        return self._rpc("refer", name, sorted(owned), ticket)
+    def refer(self, name, owned, ticket, finding=None):
+        hint = (finding,) if finding else ()
+        return self._rpc("refer", name, sorted(owned), ticket, *hint)
 
     def disposition(self, name, ticket):
         return self._rpc("disposition", name, ticket)
@@ -136,6 +137,9 @@ class Client:
     def readback(self):
         return self._rpc("readback")
 
+    def lookup_delivery(self, req):
+        return self._rpc("lookup_delivery", asdict(req))
+
     def reconcile(self, request, allocation):
         return self._rpc("reconcile", asdict(request), allocation)
 
@@ -154,6 +158,7 @@ def _serve():
     import inventory
     from cluster_manager.node_management.slurm_manager import SlurmMgr
     from adapters.metastack.shared import Shared
+    from adapters.metastack.incidents import IncidentDesk, SiteInbox
     from ccld_sop.opportunity import Work
 
     expand.isolate()
@@ -198,8 +203,18 @@ def _serve():
     rounds = {}
     current = None
 
+    desk = IncidentDesk(Path("/result/site"))
+    inbox = SiteInbox(expand, Path("/result/site/inbox"))
+    last_impact = None
+    prior = None
+
+    def notify():
+        desk.poll(Path("ctld.log"))
+        desk.deliver(inbox)
+        _write(Path("/result/site/status.json"), desk.status(job))
+
     def dispatch(op, args):
-        nonlocal port, current
+        nonlocal port, current, prior, last_impact
         if op == "bind":
             attempt, epoch = args
             if not attempt or type(epoch) is not int or epoch < 0:
@@ -207,7 +222,19 @@ def _serve():
             if port is None:
                 port = Shared(client, list(ACTIVE), attempt, epoch)
             if port.scope != (job, attempt, epoch):
-                raise ValueError("scope changed")
+                # A local restart can change the group, never the parent or
+                # its allocation. Do not transfer an open request to a new group.
+                if (
+                    port.scope != (job, attempt, epoch - 1)
+                    or current is not None
+                    or port.channel.sent is not None
+                ):
+                    raise ValueError("scope changed")
+                port.channel.verify(ACTIVE)
+                # Keep the advisory endpoint only for an already verified action.
+                # All capacity messages below still require the live generation.
+                prior = port
+                port = Shared(client, list(ACTIVE), attempt, epoch)
             return port.scope
         if op == "inspect":
             return expand.inspect(job)
@@ -219,6 +246,7 @@ def _serve():
                 port.channel.verify(owned)
             return owned
         if op == "close":
+            notify()
             final = dict(
                 job=expand.inspect(job), nodes={n: inventory.state(n) for n in ALL}
             )
@@ -236,7 +264,11 @@ def _serve():
                 deadline = time.monotonic() + 15
                 while True:
                     note = inventory.report(n, "PULSE") or ""
-                    if inventory.inspect(n) and n not in expand.inspect(job)[1]:
+                    referred = len(note.split("/")) in (4, 7)
+                    if (
+                        inventory.inspect(n, review=referred)
+                        and n not in expand.inspect(job)[1]
+                    ):
                         if (n == SPARE and current is None) or note.startswith(
                             ("SOP2/SUSPECT/", "SOP2/QUARANTINED/")
                         ):
@@ -252,11 +284,17 @@ def _serve():
                 or type(passed) is not bool
                 or n not in rounds
                 or rounds[n].generation != gen
-                or not inventory.inspect(n)
+                or not inventory.inspect(n, review=bool(rounds[n].ticket))
             ):
                 raise ValueError("stale or invalid inspection")
+            ticket = rounds[n].ticket
             note = rounds[n].report("PASS" if passed else "FAIL")
             del rounds[n]
+            if ticket:
+                state = "NORMAL" if passed else "QUARANTINED"
+                if (note or "").split("/")[:4] != ["SOP2", state, "0", ticket]:
+                    raise ValueError("owner review not confirmed")
+                return note
             expected = "SOP2/READY/0" if passed else "SOP2/QUARANTINED/0"
             # The same controller tick can lease the now healthy node to the
             # waiting job. Require the matching live offer, not just a label.
@@ -276,7 +314,23 @@ def _serve():
             from ccld_sop.impact import OperationUpdate
 
             (row,) = args
-            return port.report_impact(OperationUpdate(**row))
+            update = OperationUpdate(**row)
+            bound = port
+            if update.epoch != port.scope[2]:
+                if (
+                    not prior
+                    or not last_impact
+                    or last_impact.high_water is None
+                    or update.operation != last_impact.operation
+                    or update.epoch != last_impact.epoch
+                    or update.high_water != last_impact.high_water
+                ):
+                    raise ValueError("foreign operation report")
+                bound = prior
+            bound.report_impact(update)
+            last_impact = update
+            notify()
+            return
         if op == "assistance":
             from ccld_sop.impact import AssistanceUpdate
 
@@ -287,10 +341,10 @@ def _serve():
                 raise ValueError("foreign host")
             if op == "disposition":
                 return port.disposition(*args)
-            name, owned, ticket = args
+            name, owned, ticket, *finding = args
             if not set(owned) <= set(ALL):
                 raise ValueError("foreign allocation")
-            return port.refer(name, owned, ticket)
+            return port.refer(name, owned, ticket, *finding)
         if op == "readback":
             return port.readback()
         if op == "acknowledge":
@@ -312,6 +366,7 @@ def _serve():
             "release",
             "submit",
             "withdraw_need",
+            "lookup_delivery",
         ):
             raise ValueError("unknown operation")
         req = _request(args[0])
@@ -338,6 +393,8 @@ def _serve():
             return
         if req != current:
             raise ValueError("request changed")
+        if op == "lookup_delivery":
+            return port.lookup_delivery(req)
         if op == "withdraw_need":
             port.withdraw_need(req, args[1])
             current = None

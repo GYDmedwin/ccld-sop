@@ -38,7 +38,8 @@ static int _capacity(job_record_t *j, const char *msg)
         for (int i=0; i<node_record_count; i++) {
             node_record_t *n = node_record_table_ptr[i];
             if (!_sop_idle(n) || !bit_test(j->part_ptr->node_bitmap, i)) continue;
-            if (sop.health[i] == SOP_READY && _public_unit(n) && ++ready > ahead && _eligible(n,j->job_id,0)) {
+            if (sop.health[i] == SOP_READY && _public_unit(n) && ++ready > ahead &&
+                _eligible(n,j->job_id,0) && _preserves_cover(n)) {
                 best = n;
                 due = now;
                 break;

@@ -1,0 +1,487 @@
+diff --git a/adapters/checkpoints.py b/adapters/checkpoints.py
+index 62d69b2..63c4a3f 100644
+--- a/adapters/checkpoints.py
++++ b/adapters/checkpoints.py
+@@ -67,11 +67,21 @@ class Layout:
+             raise ValueError("not a whole-host substitution")
+ 
+ 
++@dataclass(frozen=True)
++class FencedGroup:
++    """Optional effective cursor from the same barrier that fenced the writers."""
++
++    instances: tuple
++    step: int
++    samples: int
++    batch: int
++
++
+ class CheckpointRestart:
+     """Site callbacks must stop all old writers and return fresh supervised evidence.
+ 
+     retire(activation) returns the joined/fenced instance IDs, including prior
+-    exits. launch(activation) returns (request_id, new DecisionInbox, optional
++    exits, or a FencedGroup for fixed-work training. launch(activation) returns (request_id, new DecisionInbox, optional
+     rank->digest map). Neither callback may allocate or release nodes.
+     elastic(binding, directory, step) is an optional read-only Snapshot
+     provider. A changed layout requires a restored-state digest per rank.
+@@ -164,8 +174,9 @@ class CheckpointRestart:
+         )
+         # A shorter target cannot identify the writers in the old group.
+         stopping.pop("partition", None)
+-        stopped = tuple(self.retire(deepcopy(stopping)))
+-        if sorted(stopped) != sorted(old.instances):
++        stopped = self.retire(deepcopy(stopping))
++        cursor = stopped if isinstance(stopped, FencedGroup) else None
++        if sorted(cursor.instances if cursor else stopped) != sorted(old.instances):
+             raise ValueError("unfenced old group")
+         # Fencing can take seconds. The earlier check cannot authorize a launch
+         # on a changed allocation or with a checkpoint removed in the meantime.
+@@ -221,6 +232,20 @@ class CheckpointRestart:
+                     values = {digests[i] for i in members}
+                     if len(values) != 1 or not all(values):
+                         raise ValueError("inconsistent replica shard")
++        # The new inbox has proved the exact handoff. It can now feed progress
++        # to the original operation, without inheriting any capacity authority.
++        if (
++            cursor and getattr(p, "reports", None)
++            and type(cursor.batch) is int and cursor.batch > 0
++            and steps.samples == steps.common * cursor.batch
++            and (not partition or partition["global_batch"] == cursor.batch)
++        ):
++            owner = getattr(p.inbox, "impact_owner", None)
++            p.reports.stopped(
++                token, cursor.step, cursor.samples, cursor.batch,
++                previous=owner.last if owner else None,
++            )
++            inbox.impact_owner = p.reports
+         return dict(
+             request=token,
+             epoch=view.epoch,
+diff --git a/adapters/cm.py b/adapters/cm.py
+index ed0dbe1..ac73202 100644
+--- a/adapters/cm.py
++++ b/adapters/cm.py
+@@ -452,6 +452,9 @@ class Planner:
+         if benefit is not None:
+             summary["benefit"] = benefit
+         review = self.inbox.review.check(view, health)
++        owner = getattr(self.inbox, "impact_owner", None)
++        if owner and not self.reports.last:
++            owner.progress(self.inbox, review)
+         if review:
+             summary["training_review"] = review
+             if (
+diff --git a/adapters/impact.py b/adapters/impact.py
+index 99963b8..226b71c 100644
+--- a/adapters/impact.py
++++ b/adapters/impact.py
+@@ -132,12 +132,109 @@ class JobReports(JobOutbox):
+             loss_bp=loss,
+         )
+ 
++    def stopped(self, request, step, samples, batch, *, previous=None):
++        """Pin the last confirmed cursor after the old writers stop."""
++        if (
++            type(batch) is int
++            and batch > 0
++            and type(step) is int
++            and step > 0
++            and type(samples) is int
++            and samples == step * batch
++        ):
++            prior = self.last or previous
++            link = None
++            if (
++                prior
++                and prior.job == self.job
++                and prior.attempt == self.binding["attempt"]
++                and prior.epoch in (self.binding["epoch"], self.binding["epoch"] - 1)
++                and prior.result == "resumed"
++                and prior.operation != request
++                and (
++                    prior.performance != "stable"
++                    or prior.high_water is not None
++                    and prior.common < prior.high_water
++                )
++            ):
++                link = prior.operation
++                # Another failure during replay must not lower the original goal.
++                step = max(step, prior.high_water or 0)
++            self.stop_cursor = (request, step, batch, link)
++
++    def progress(self, inbox, review):
++        """Revisit the original operation only on evidence from its verified successor."""
++        self.poll()
++        row = self.last
++        if not row or row.high_water is None or row.result != "resumed":
++            return
++        if row.performance == "stable" and row.common > row.high_water:
++            return  # Later unrelated slowdowns cannot reopen the old intervention.
++        cursor = getattr(self, "stop_cursor", None)
++        view = inbox.view
++        steps = view.steps
++        if (
++            not cursor
++            or cursor[0] != row.operation
++            or inbox.job != row.job
++            or view.attempt != row.attempt
++            or view.epoch != row.epoch + 1
++            or view.loaded != row.basis
++            or view.exits
++            or view.unavailable
++            or not steps
++            or steps.issue
++            or steps.expected_load != row.basis
++            or steps.first_after_load is None
++            or steps.first_after_load > row.common
++            or steps.updated != steps.common
++            or steps.common is None
++            or steps.common < row.common
++            or steps.samples != steps.common * cursor[2]
++        ):
++            return
++        common = steps.common
++        state, loss = row.performance, row.loss_bp
++        if (
++            review
++            and review.get("source") == "training_log"
++            and review.get("first", 0) > steps.first_after_load
++            and review.get("last") == common
++            and len(review.get("losses", ())) == 2
++            and review.get("state") in ("stable", "degraded")
++        ):
++            state = review["state"]
++            loss = int(10000 * min(review["losses"])) if state == "degraded" else None
++        crossed = (
++            row.common < row.high_water <= common
++            or row.common == row.high_water < common
++        )
++        if state == row.performance and not crossed:
++            return
++        self._publish(
++            operation=row.operation,
++            action=row.action,
++            result=row.result,
++            basis=row.basis,
++            high_water=row.high_water,
++            previous=row.previous,
++            common=common,
++            performance=state,
++            loss_bp=loss,
++        )
++
+     def execution(self, action, request, basis, *, first=None, check=None):
+         """Called by the executor only. A proposed plan is never an operation."""
+         if self.last and self.last.operation == request and self.last.check == check:
+             return
++        cursor = getattr(self, "stop_cursor", None)
++        track = (
++            first is not None and cursor and cursor[0] == request and cursor[1] >= basis
++        )
+         self._publish(
+             operation=request,
++            high_water=cursor[1] if track else None,
++            previous=cursor[3] if track else None,
+             action=action,
+             basis=basis,
+             common=first,
+diff --git a/adapters/metastack/__init__.py b/adapters/metastack/__init__.py
+index 574fbaf..dc16dd8 100644
+--- a/adapters/metastack/__init__.py
++++ b/adapters/metastack/__init__.py
+@@ -196,6 +196,7 @@ class MetaStack:
+                 row.loss_bp,
+                 row.rail,
+                 row.check,
++                *((row.high_water, row.previous) if row.high_water is not None else ()),
+             ),
+         )
+ 
+diff --git a/metastack/impact.inc b/metastack/impact.inc
+index f81bcee..750a028 100644
+--- a/metastack/impact.inc
++++ b/metastack/impact.inc
+@@ -4,6 +4,7 @@
+ typedef struct {
+     char attempt[97], op[17], action[12], result[13], performance[12], check[65];
+     char epoch[10], revision[10], observed[20], basis[11], common[11], loss[6], rail[6];
++    char high[11], previous[17];
+ } sop_impact_t;
+ 
+ static bool _impact_number(const char *s)
+@@ -20,9 +21,20 @@ static bool _impact_parse(const char *s, sop_impact_t *r)
+                r->attempt, r->epoch, r->revision, r->observed, r->op,
+                r->action, r->result, r->basis, r->common, r->performance,
+                r->loss, r->rail, r->check, &used) != 13 ||
+-        !used || s[used] || strlen(r->op) != 16 || !atoi(r->revision) ||
++        !used || strlen(r->op) != 16 || !atoi(r->revision) ||
+         !strtoull(r->observed,NULL,10))
+         return false;
++    r->high[0] = r->previous[0] = 0;
++    if (s[used]) {
++        int n = 0;
++        if (sscanf(s+used,"/%10[0-9]/%16[0-9a-f-]%n",r->high,r->previous,&n)!=2 ||
++            !n || s[used+n] || strcmp(r->result,"resumed") ||
++            !strcmp(r->action,"reroute") ||
++            strtoull(r->high,NULL,10) < strtoull(r->basis,NULL,10) ||
++            (strcmp(r->previous,"-") && (strlen(r->previous)!=16 ||
++             strchr(r->previous,'-') || !strcmp(r->previous,r->op))))
++            return false;
++    }
+     bool reroute = !strcmp(r->action, "reroute");
+     bool resumed = !strcmp(r->result, "resumed");
+     bool failed = !strcmp(r->result, "unconfirmed");
+@@ -47,6 +59,11 @@ static bool _impact_parse(const char *s, sop_impact_t *r)
+ 
+ #include "assistance.inc"
+ 
++static bool _caught_up(const sop_impact_t *r)
++{
++    return *r->high && strtoull(r->common,NULL,10) >= strtoull(r->high,NULL,10);
++}
++
+ static int _sop_impact(job_record_t *j, const char *msg)
+ {
+     sop_impact_t r;
+@@ -68,15 +85,19 @@ static int _sop_impact(job_record_t *j, const char *msg)
+                 return EINVAL;
+             if (!strcmp(old.op, r.op)) {
+                 if (strcmp(old.action,r.action) || strcmp(old.basis,r.basis) ||
++                    strcmp(old.high,r.high) || strcmp(old.previous,r.previous) ||
++                    (*r.high && strcmp(old.performance,"pending") &&
++                     !strcmp(r.performance,"pending")) ||
+                     !strcmp(r.result,"applied") ||
+                     (!strcmp(old.result,"resumed") && (!strcmp(r.result,"unconfirmed") ||
+                      strtoull(r.common,NULL,10) < strtoull(old.common,NULL,10))))
+                     return EINVAL;
+                 /* Initial stable windows merely confirm that performance is
+                  * normal. A measured drop or its end changes the user's view. */
+-                if (!strcmp(old.result,r.result) &&
++                if (_caught_up(&old) == _caught_up(&r) &&
++                    !strcmp(old.result,r.result) &&
+                     (!strcmp(old.performance,r.performance) ||
+-                     (!strcmp(old.performance,"pending") &&
++                     (!*r.high && !strcmp(old.performance,"pending") &&
+                       !strcmp(r.performance,"stable"))))
+                     notify = false;
+             }
+@@ -91,7 +112,11 @@ static int _sop_impact(job_record_t *j, const char *msg)
+                  atoi(r.loss) / 100.0);
+     if (!strcmp(r.performance,"stable"))
+         snprintf(rate,sizeof(rate)," Throughput is within the normal range.");
+-    if (strcmp(r.action,"reroute"))
++    if (*r.high)
++        snprintf(replay,sizeof(replay),_caught_up(&r) ?
++                 " Loaded step %s. Caught up to step %s." :
++                 " Loaded step %s. Replaying up to step %s.",r.basis,r.high);
++    else if (strcmp(r.action,"reroute"))
+         snprintf(replay,sizeof(replay)," Loaded step %s. Some steps may be repeated.",r.basis);
+     if (!rate[0])
+         snprintf(rate,sizeof(rate)," Throughput has not yet been verified.");
+diff --git a/adapters/metastack/incidents.py b/adapters/metastack/incidents.py
+index c611d93..ccef419 100644
+--- a/adapters/metastack/incidents.py
++++ b/adapters/metastack/incidents.py
+@@ -96,7 +96,9 @@ class IncidentDesk:
+             loss,
+             rail,
+             check,
++            *cursor,
+         ) = payload.split("/")
++        high, previous = cursor or (None, "-")
+         return dict(
+             job=job,
+             attempt=run,
+@@ -111,6 +113,8 @@ class IncidentDesk:
+             performance=rate,
+             loss_bp=None if loss == "-" else int(loss),
+             check=check,
++            high_water=int(high) if high else None,
++            previous=None if previous == "-" else previous,
+         )
+ 
+     def _impact_text(self, r):
+@@ -123,7 +127,12 @@ class IncidentDesk:
+         if r["result"] == "unconfirmed":
+             return f"Training progress after {what} is unconfirmed. Operations will verify it."
+         text = f"Training resumed after {what}. Confirmed update {r['common']}."
+-        if r["action"] != "reroute":
++        if r.get("high_water") is not None:
++            state = (
++                "Caught up to" if r["common"] >= r["high_water"] else "Replaying up to"
++            )
++            text += f" Loaded step {r['basis']}. {state} step {r['high_water']}."
++        elif r["action"] != "reroute":
+             text += f" Loaded step {r['basis']}. Some steps may be repeated."
+         if r["performance"] == "degraded":
+             text += f" Throughput fell by at least {r['loss_bp']/100:.2f}% in the measured windows."
+@@ -212,7 +221,14 @@ class IncidentDesk:
+         row["kind"] = kind
+         if previous:
+             self._retire(previous)
+-            for name in ("owner", "announced"):
++            for name in (
++                "owner",
++                "announced",
++                "first",
++                "caught_at",
++                "advanced_at",
++                "resolved_by",
++            ):
+                 if name in previous:
+                     row[name] = previous[name]
+         self.cases[key] = row
+@@ -221,6 +237,14 @@ class IncidentDesk:
+         else:
+             if row["result"] == "resumed":
+                 self._cancel_pending(row, {"review", "checkpoint", "authorization"})
++                if row.get("high_water") is not None:
++                    row.setdefault("first", row["common"])
++                    if row["common"] >= row["high_water"]:
++                        row.setdefault("caught_at", row["common"])
++                        if row["common"] > row["high_water"]:
++                            row.setdefault("advanced_at", row["common"])
++                        if row["performance"] == "stable":
++                            self._resolve_earlier(row)
+                 for h in self.cases.values():
+                     if (
+                         h["kind"] == "HELP"
+@@ -256,6 +280,39 @@ class IncidentDesk:
+                         ),
+                     )
+ 
++    def _resolve_earlier(self, row):
++        # A replacement may end a previous degradation. Keep both measurements
++        # and their individual delivery histories. Never waive device checks.
++        while row.get("previous"):
++            candidates = [
++                self.cases.get(
++                    _key(row["job"], row["attempt"], epoch, "IMPACT", row["previous"])
++                )
++                for epoch in (row["epoch"], row["epoch"] - 1)
++            ]
++            matches = [
++                x
++                for x in candidates
++                if x
++                and x["result"] == "resumed"
++                and not x.get("resolved_by")
++                and x["observed_ns"] < row["observed_ns"]
++                and (x.get("high_water") or 0) <= row["high_water"]
++            ]
++            if len(matches) != 1:
++                break
++            prior = matches[0]
++            prior["resolved_by"] = row["id"]
++            for item in self.deliveries.values():
++                if (
++                    item["route"] == "pending"
++                    and item["kind"] == "impact"
++                    and tuple(item["scope"]) == _scope(prior)
++                    and item["reference"] == prior["id"]
++                ):
++                    item["route"] = "superseded"
++            row = prior
++
+     def consume(self, line):
+         """Only consume the site's dedicated private slurmctld log."""
+         match = re.search(
+@@ -637,24 +694,48 @@ class IncidentDesk:
+         """Follow exact references only. Independent issues can outlive a case."""
+         row = self.cases[key]
+         job = row["job"]
+-        request = row.get("request") if row["kind"] == "HELP" else row["id"]
+-        related = {key}
+-        if request:
+-            related.update(
+-                k
+-                for k, r in self.cases.items()
+-                if _scope(r) == _scope(row)
+-                and (r.get("request") if r["kind"] == "HELP" else r["id"]) == request
+-            )
+-        transfer = _key(job, request)
+-        ticket = self.transfers.get(transfer, {}).get("ticket")
+-        references = {self.cases[k]["id"] for k in related}
+-        deliveries = {
++        # A later operation can settle the earlier training impact while its
++        # own release is still outstanding. Query both through the original ID.
++        links = {}
++        for k, item in self.cases.items():
++            if (item["job"], item["attempt"]) != (job, row["attempt"]):
++                continue
++            targets = []
++            if item["kind"] == "HELP" and item.get("request"):
++                targets.append(_key(*_scope(item), "IMPACT", item["request"]))
++            if item.get("previous"):
++                for epoch in (item["epoch"], item["epoch"] - 1):
++                    prev = _key(job, row["attempt"], epoch, "IMPACT", item["previous"])
++                    if self.cases.get(prev, {}).get("resolved_by") == item["id"]:
++                        targets.append(prev)
++            for target in targets:
++                links.setdefault(k, set()).add(target)
++                links.setdefault(target, set()).add(k)
++
++        related, todo = set(), [key]
++        while todo:
++            current = todo.pop()
++            if current not in related:
++                related.add(current)
++                todo.extend(links.get(current, ()))
++        included = set(related)
++        references = set()
++        for k in related:
++            item = self.cases.get(k)
++            if item:
++                references.add((_scope(item), item["id"]))
++                request = item.get("request") if item["kind"] == "HELP" else item["id"]
++                if request:
++                    transfer = _key(job, request)
++                    included.add(transfer)
++                    ticket = self.transfers.get(transfer, {}).get("ticket")
++                    if ticket:
++                        included.add(_key(job, ticket))
++        included.update(
+             k
+             for k, n in self.deliveries.items()
+-            if tuple(n["scope"]) == _scope(row) and n["reference"] in references
+-        }
+-        included = related | deliveries | {transfer, _key(job, ticket)}
++            if (tuple(n["scope"]), n["reference"]) in references
++        )
+         pending = {
+             d: [k for k in items if k in included]
+             for d, items in self.status(job)["pending"].items()
+@@ -677,8 +758,17 @@ class IncidentDesk:
+                     and not any(self._continued(r, a) for a in self.cases.values())
+                 ):
+                     pending["training"].append(key)
+-            elif not self._ended(r) and (
+-                r["result"] != "resumed" or r["performance"] == "degraded"
++            elif (
++                not self._ended(r)
++                and not r.get("resolved_by")
++                and (
++                    r["result"] != "resumed"
++                    or r["performance"] == "degraded"
++                    or (
++                        r.get("high_water") is not None
++                        and ("caught_at" not in r or r["performance"] == "pending")
++                    )
++                )
+             ):
+                 pending["training"].append(key)
+         for key, t in self.transfers.items():
+diff --git a/ccld_sop/impact.py b/ccld_sop/impact.py
+index 5576239..29d9f86 100644
+--- a/ccld_sop/impact.py
++++ b/ccld_sop/impact.py
+@@ -19,6 +19,8 @@ class OperationUpdate:
+     loss_bp: int | None = None
+     rail: int | None = None  # logical source rail, not a physical fault diagnosis
+     check: str | None = None
++    high_water: int | None = None  # last effective step of a fixed-work group
++    previous: str | None = None  # the specific earlier impact this action addresses
+ 
+ 
+ @dataclass(frozen=True, slots=True)

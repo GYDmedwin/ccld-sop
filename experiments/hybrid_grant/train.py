@@ -3,6 +3,7 @@
 import checkpoint
 from cluster_manager.runtime.step_receipt import report_step
 from adapters.hardware import gpu_address
+from adapters.route_worker import execute
 import ctypes
 import hashlib
 
@@ -278,7 +279,8 @@ def training(rank, device, control):
             ids = torch.randint(VOCAB, (1, SEQ + 1), generator=rng, device=device)
             batches.append((ids[:, :-1].contiguous(), ids[:, 1:].contiguous()))
         torch.cuda.synchronize(device)
-        if step == 41:
+        if step == 41 and not resume:
+            start_boundary = time.monotonic_ns()
             dist.barrier(group=control)
             plugin = ctypes.CDLL(os.environ["NCCL_NET_PLUGIN"])
             # Only ranks on the second host have a rail selected for injection.
@@ -286,16 +288,10 @@ def training(rank, device, control):
             if fire:
                 assert plugin.private_boundary(1) == 2
             dist.barrier(group=control)
-            state = plugin.private_boundary(0)
-            assert state in (0, 2)
-            peer = [None] * 16
-            dist.all_gather_object(peer, state, group=control)
-            affected = [i for i, v in enumerate(peer) if v]
-            assert len(affected) == 2 and all(i >= 8 for i in affected)
-            if state or peer[rank ^ 8]:
-                assert plugin.private_boundary(2) == state
-            mark("boundary", qp_errors=state)
-            dist.barrier(group=control)
+            peer, = (r for r in layouts["dp"] if r != rank)
+            if not execute(plugin, control, root, rank, peer, step - 1, start_boundary, mark):
+                mark("held", step=step - 1)
+                break
         start = time.monotonic_ns()
         losses = schedule(
             forward_step_func=step_forward,

@@ -15,6 +15,11 @@
 #include <memory>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
 
@@ -40,8 +45,16 @@ static u64 gap_ns = 0;
 // Entry zero is the original QP. Entry one is always used for the first replay.
 static int path_count = 2;
 static bool distribute = false;
-// Stable endpoint retains its original HCA even on a peer's alternate QP.
-static int hca(int path) { return rank < 8 ? primary : (primary + path) % 4; }
+// The old automatic failover is an explicit control arm of the private test.
+// A normal plugin never initiates a replay or follows an unsolicited peer CTS.
+static bool legacy_reroute = false;
+// Boundary tests keep the first HCA. In-flight replay rotates both endpoints.
+#ifdef JOB_INFLIGHT
+static constexpr bool flight = true;
+#else
+static constexpr bool flight = false;
+#endif
+static int hca(int path) { return !flight && rank < 8 ? primary : (primary + path) % 4; }
 static bool hot = true;
 static std::atomic<unsigned> serial{0};
 static int logfile = -1;
@@ -71,7 +84,7 @@ struct Endpoint {
 struct Hello {
   u64 id;
   int from, to;
-  int paths, fanout;
+  int paths, fanout, legacy, inflight;
   Endpoint ep[4];
 };
 
@@ -222,9 +235,16 @@ struct Work {
   u64 seq = 0;
   int path = 0;
 };
+#ifdef JOB_INFLIGHT
+#include "receiver.h"
+#endif
 struct Channel {
+#ifdef JOB_INFLIGHT
+  std::unique_ptr<ReceiverTrace> receiver;
+#endif
   int fd[1] = {-1}, peer = -1, lane = 0, peak = 0, status = 0;
   Handle handle{};
+  char request[33]{};
   Hello mine{}, other{};
   size_t sent = 0, got = 0;
   Path path[4];
@@ -278,10 +298,15 @@ void note(Channel *c, const char *name, Work *w, int bytes = -1, int lane = -1, 
   char s[1400];
   if (lane < 0)
     lane = c->lane;
-  char endpoint[64]{};
-  if (!strcmp(name, "rx_cq_error") || !strcmp(name, "failed") || !strcmp(name, "boundary_switch")) {
+  char endpoint[128]{};
+  if (!strcmp(name, "rx_cq_error") || !strcmp(name, "failed") ||
+      !strcmp(name, "qp_readback") || !strcmp(name, "boundary_switch")) {
     const int path = lane && w ? w->path : 0;
     snprintf(endpoint, sizeof(endpoint), ",\"nic\":\"%s\",\"port\":1", card_names[hca(path)]);
+  }
+  if (c->request[0]) {
+    auto offset = strlen(endpoint);
+    snprintf(endpoint+offset, sizeof(endpoint)-offset, ",\"request\":\"%s\"", c->request);
   }
   int n = snprintf(
       s, sizeof s,
@@ -308,6 +333,10 @@ ncclResult_t init(ncclDebugLogger_t) {
   alternate = (primary+1)%4;
 #ifdef TEST_PRIVATE_QP
   gap_ns = u64(std::clamp(setting("TEST_BACKUP_GAP_US",0),0,4000))*1000;
+#ifdef TEST_LEGACY_CONTROL
+  const char *legacy = getenv("CCLD_SOP_LEGACY_REROUTE");
+  legacy_reroute = legacy && !strcmp(legacy, "1");
+#endif
 #endif
   path_count = setting("RDMA_PATHS",2);
   distribute = setting("RDMA_BALANCE",0) != 0;
@@ -390,7 +419,7 @@ ncclResult_t listen_pair(int, void *raw, void **out) {
   *out = l;
   return ncclSuccess;
 }
-// TCP exchanges fixed-size endpoint descriptors once.
+// Bootstrap exchanges endpoint descriptors. In-flight grants reuse this stream.
 // EINPROGRESS is handled by the nonblocking transfer pump.
 ncclResult_t connect_pair(int, void *raw, void **out, ncclNetDeviceHandle_v8_t **) {
   auto c = new Channel;
@@ -453,6 +482,8 @@ bool open_paths(Channel *c) {
   c->mine.to = rank ^ 8;
   c->mine.paths = path_count;
   c->mine.fanout = distribute;
+  c->mine.legacy = legacy_reroute;
+  c->mine.inflight = flight;
   for (int i = 0; i < path_count; i++)
     if (!c->path[i].open_device(i, c->mine.ep[i], c->sender)) {
       perror("open devices");
@@ -472,7 +503,8 @@ int prepare(Channel *c) {
   if (f <= 0)
     return f;
   if (c->other.id != c->mine.id || c->other.to != rank || c->other.from != (rank ^ 8) ||
-      c->other.paths != path_count || c->other.fanout != int(distribute))
+      c->other.paths != path_count || c->other.fanout != int(distribute) ||
+      c->other.legacy != c->mine.legacy || c->other.inflight != c->mine.inflight)
     return -1;
   c->peer = c->other.from;
   for (int i = 0; i < path_count; i++) {
@@ -489,8 +521,10 @@ int prepare(Channel *c) {
       p.rx->base.ready = 1;
     }
   }
-  close(c->fd[0]);
-  c->fd[0] = -1;
+  if (!flight || legacy_reroute) {
+    close(c->fd[0]);
+    c->fd[0] = -1;
+  }
   c->online = true;
   for (int i = 0; i < path_count; ++i)
     c->observer.path(i, c->path[i].ctx, card_names[hca(i)]);
@@ -524,7 +558,7 @@ ncclResult_t dereg(void *, void *ptr) {
 }
 
 #ifdef TEST_PRIVATE_QP
-// The injector is compiled out of both overhead measurements.
+// The paired fault trials compile the same private injector in both arms.
 // On a selected request replace only its WR chain. Write half the bytes,
 // followed on the same RC QP by a marker to the peer's private test word.
 // Never send the immediate completion. Recovery cannot see the marker.
@@ -592,16 +626,25 @@ ncclResult_t submit(Work *w) {
   return ret;
 }
 
+#ifdef JOB_INFLIGHT
+#include "flight.h"
+#endif
+
 // Each direction retires in order. Only the receiver can publish a new
 // breakpoint, by posting an ordinary CTS at the *same* FIFO index on rail 1.
 ncclResult_t resume_rx(Channel *c, Work *first) {
-  if (!hot || c->lane || c->sender || failure_wc.status != IBV_WC_WR_FLUSH_ERR ||
+  if ((!legacy_reroute && !flight) || !hot || c->lane || c->sender ||
+      failure_wc.status != IBV_WC_WR_FLUSH_ERR ||
       failure_wc.qp_num != c->path[0].qp->qp_num || failure_wc.wr_id >= MAX_REQUESTS ||
       &c->path[0].rx->base.reqs[failure_wc.wr_id] != first->req || !c->path[0].stop())
     return ncclRemoteError;
   c->cq_time = now();
   c->status = failure_wc.status;
   note(c, "flush_seen", first);
+#ifdef JOB_INFLIGHT
+  if (!legacy_reroute && !receiver_grant(c, first)) return ncclRemoteError;
+  note(c, "repost", first);
+#endif
   c->switched = c->done + 1;
   c->lane = 1;
   c->path[1].rx->remFifo.fifoTail = c->done;
@@ -616,6 +659,8 @@ ncclResult_t resume_rx(Channel *c, Work *first) {
   return ncclSuccess;
 }
 ncclResult_t resume_tx(Channel *c) {
+  if (!legacy_reroute && !flight)
+    return ncclRemoteError;
   if (!hot || !c->sender)
     return ncclSuccess;
   if (!c->lane) {
@@ -624,11 +669,15 @@ ncclResult_t resume_tx(Channel *c) {
     if (slot.idx != c->done + 1)
       return ncclSuccess;
     __sync_synchronize();
-    if (c->done == c->posted || !c->path[0].stop())
+    if (c->done == c->posted)
       return ncclRemoteError;
     Work *first = c->at(c->done + 1);
     if (first->seq != c->done + 1 || slot.tag != uint32_t(first->tag) || slot.size < first->cap)
       return ncclRemoteError;
+#ifdef JOB_INFLIGHT
+    if (!legacy_reroute && !sender_grant(c, first)) return ncclRemoteError;
+#endif
+    if (!c->path[0].stop()) return ncclRemoteError;
     tx->fifoHead = c->done;
     c->switched = c->restart = c->done + 1;
     c->lane = 1;
@@ -701,15 +750,17 @@ ncclResult_t test(void *request, int *done, int *size) {
   int bytes = 0;
   ncclResult_t rc = ncclIbTest(w->req, done, &bytes);
   if (rc != ncclSuccess) {
-    if (rc == ncclRemoteError && c->path[w->path].qp->qp_num == failure_wc.qp_num)
+    if (rc == ncclRemoteError && c->path[w->path].qp->qp_num == failure_wc.qp_num) {
+      c->status = failure_wc.status;
       c->observer.completion(w->path, failure_wc);
+    }
     if (!c->sender && rc == ncclRemoteError && resume_rx(c, w) == ncclSuccess)
       return ncclSuccess;
     note(c, "failed", w);
     return rc;
   }
   if (!*done) {
-    if (c->sender && hot && !c->lane)
+    if (c->sender && (legacy_reroute || flight) && hot && !c->lane)
       NCCLCHECK(resume_tx(c));
     return ncclSuccess;
   }
@@ -734,6 +785,9 @@ ncclResult_t end(void *p) {
   auto c = (Channel *)p;
   active[c->sender].store(nullptr);
   note(c, "close", nullptr);
+#ifdef JOB_INFLIGHT
+  if (c->receiver) c->receiver->save();
+#endif
   delete (Channel *)p;
   return ncclSuccess;
 }
@@ -741,35 +795,102 @@ ncclResult_t finish(void *p) {
   delete (Listener *)p;
   return ncclSuccess;
 }
+#ifdef TEST_PRIVATE_QP
+// Only the synchronized training thread invokes these boundary operations.
+// Keep the connection identity and sequence local to the transport. The job
+// command is checked against the event and membership by the worker.
+struct Boundary {
+  Channel *side[2]{};
+  u64 id[2]{}, completed[2]{};
+  int errors = 0;
+  bool ready = false;
+};
+static thread_local Boundary observed;
+
+static int qp_state(Path &p) {
+  ibv_qp_attr a{};
+  ibv_qp_init_attr init{};
+  if (!p.qp || ibv_query_qp(p.qp, &a, IBV_QP_STATE, &init)) return -1;
+  return int(a.qp_state);
+}
+
+static int read_boundary(Boundary &b, bool inject, bool log) {
+  if (rank < 0 || rank >= 16 || !distribute || path_count != 4) return -1;
+  for (int i = 0; i < 2; ++i) {
+    auto c = active[i].load();
+    if (!c || !c->online || c->peer != (rank ^ 8) || !c->done ||
+        c->posted != c->done || c->restart || c->stalled) return -2;
+    // An already rerouted pair participates in the vote without proposing
+    // the failed primary again. Never switch the same channel twice.
+    if (c->lane && (inject || !log)) return -2;
+    b.side[i] = c;
+    b.id[i] = c->handle.id;
+    b.completed[i] = c->done;
+  }
+  if (b.side[0]->lane || b.side[1]->lane)
+    return b.side[0]->lane && b.side[1]->lane ? 0 : -2;
+  bool backups = !inject;
+  for (auto c : b.side) {
+    if (inject && (rank < 8 || primary != setting("TEST_RAIL") || !c->path[0].stop()))
+      return -3;
+    const int state = qp_state(c->path[0]);
+    if (state < 0) return -4;
+    if (state != IBV_QPS_ERR && state != IBV_QPS_RTS) return -5;
+    b.errors += state == IBV_QPS_ERR;
+    c->status = state;
+    if (log) note(c, "qp_readback", nullptr);
+    for (int path = 1; backups && path < path_count; ++path)
+      backups = qp_state(c->path[path]) == IBV_QPS_RTS;
+  }
+  // This executor only handles a drained pair, with both directions on the
+  // same side healthy or both failed. No in-flight replay in managed mode.
+  // On this asymmetric executor the first host keeps its original HCA.
+  b.ready = backups && (b.errors == 0 || (rank >= 8 && b.errors == 2));
+  return b.errors;
+}
+
+static int switch_boundary(int expected, int peer) {
+  const auto prior = observed;
+  observed = {};  // Consume once, even if the boundary is stale.
+  if (!prior.ready || peer != (rank ^ 8) || expected != prior.errors) return -6;
+  Boundary current{};
+  if (read_boundary(current, false, false) != expected || !current.ready) return -7;
+  for (int i = 0; i < 2; ++i)
+    if (current.id[i] != prior.id[i] || current.completed[i] != prior.completed[i])
+      return -8;
+  // Validate both directions before modifying either one.
+  for (auto c : current.side) {
+    c->switched = c->done + 1;
+    c->lane = 1;
+    note(c, "boundary_switch", nullptr);
+  }
+  return current.errors;
+}
+#endif
 } // namespace
 extern "C" {
 #ifdef TEST_PRIVATE_QP
 // Only called between synchronized updates. Never change a device, link or port.
 // Read back both real QP states independently of the injector.
 int private_boundary(int operation) {
-  if (rank<0 || rank>=16 || !distribute || path_count!=4) return -1;
-  int errors=0;
-  for(int i=0;i<2;i++){
-    auto c=active[i].load();
-    if(!c || !c->online || c->posted!=c->done || c->done==0 || c->lane) return -2;
-    if(operation == 1) {
-      if(rank<8 || primary!=setting("TEST_RAIL") || !c->path[0].stop()) return -3;
-    }
-    ibv_qp_attr a{}; ibv_qp_init_attr ini{};
-    if(ibv_query_qp(c->path[0].qp,&a,IBV_QP_STATE,&ini)) return -4;
-    if(a.qp_state!=IBV_QPS_ERR && a.qp_state!=IBV_QPS_RTS) return -5;
-    errors+=a.qp_state==IBV_QPS_ERR;
-    c->status=a.qp_state;
-    if(operation==2){
-      c->switched=c->done+1;
-      c->lane=1;
-      note(c,"boundary_switch",nullptr);
-    } else note(c,"qp_readback",nullptr);
-  }
-  return errors;
+  if (operation == 2)
+    return legacy_reroute ? switch_boundary(observed.errors, rank ^ 8) : -6;
+  observed = {};
+  if (operation != 0 && operation != 1) return -1;
+  return read_boundary(observed, operation == 1, true);
+}
+int private_job_ready() {
+  return observed.ready;
+}
+int private_job_reroute(int expected_errors, int peer_rank) {
+  return legacy_reroute ? -6 : switch_boundary(expected_errors, peer_rank);
 }
 void arm_private_qp() {
-  // The old partial-write injector is disabled in this boundary experiment.
+#ifdef JOB_INFLIGHT
+  // Stop only the private receive QP after the peer has written half a frame.
+  if (rank == 8) arm.store(1);
+  if (rank == 0) arm.store(2);
+#endif
 }
 #endif
 ncclNet_v8_t ncclNetPlugin_v8 = {"NativeIB",   init,        devices, props,   listen_pair,
