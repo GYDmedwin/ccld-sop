@@ -70,6 +70,10 @@ def package(
             # The earlier single-price and archived policy kits predate
             # concurrent device review. Restore their wire format together.
             subprocess.run(
+                ["git", "apply", "--no-index", "--reverse", str(here / "to_retry.patch")],
+                cwd=kit, check=True,
+            )
+            subprocess.run(
                 ["git", "apply", "--no-index", "--reverse", str(here / "to_convergence.patch")],
                 cwd=kit, check=True,
             )

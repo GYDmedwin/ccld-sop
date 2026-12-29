@@ -10,7 +10,8 @@ import time
 from ccld_sop.capacity import CapacityPort, Request, demand
 from ccld_sop.elastic import ElasticPlan
 from ccld_sop.policy import Action, Plan
-from .checkpoints import CheckpointRestart, claim, distinct
+from .checkpoints import CheckpointRestart, LocalRetryStopped, claim, distinct
+from ccld_sop.impact import USER_BLOCKERS
 
 
 class Coordination:
@@ -300,6 +301,8 @@ class Coordination:
                 raise ValueError("missing native proof")
         except Exception as exc:
             native = dict(unknown=type(exc).__name__)
+            if reason in USER_BLOCKERS:
+                reason = "restart_unconfirmed"
         first = getattr(getattr(self.planner, "dp", None), "first_commit", None)
         # A missing ACK or return receipt after observed training progress
         # leaves a site obligation. It cannot revoke the job's observation.
@@ -322,6 +325,11 @@ class Coordination:
             next_check="verify current allocation and workers before any retry or release",
             monotonic_ns=time.monotonic_ns(),
         )
+        if reason in USER_BLOCKERS and receipt["status"] == "LOCAL" and not self.need:
+            # A witnessed exit of the entire new group is a known failed retry.
+            # No grant is outstanding and no resumption can be reported.
+            self.operation = None
+            self.hold.update(owner="user", next_check="review the job before retrying")
         if receipt.get("site_reason"):
             self.hold["site_reason"] = receipt["site_reason"]
         if (
@@ -676,6 +684,9 @@ class Coordination:
                 )
             self.record("verified", reply=reply, first=proof)
             return proof
+        except LocalRetryStopped as failure:
+            self.escalate(str(failure), req, receipt, step)
+            return None
         except Exception:
             self.escalate("restart_unconfirmed", req, receipt, step)
             raise

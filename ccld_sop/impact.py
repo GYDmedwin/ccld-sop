@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+USER_BLOCKERS = frozenset(("unchanged_input_conflict", "retry_no_progress"))
+
 
 @dataclass(frozen=True, slots=True)
 class OperationUpdate:

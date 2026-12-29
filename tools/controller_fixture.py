@@ -4,14 +4,32 @@ import subprocess
 from tools.prepare_metastack import ROOT, build
 
 
-def compile_controller(tmp_path, suite):
+def compile_controller(tmp_path, suite, *, site_events=False):
     build(tmp_path / "metastack")
     harness = tmp_path / "tests"
     harness.mkdir()
     src = ROOT / "tests/queue_fixture.c"
+    fixture = src.read_text()
+    if site_events:
+        # The cycle driver reads command replies on stdout. Keep the real
+        # controller notices on a separate stream for the site reader.
+        stub = "static void info(const char *fmt,...) { (void)fmt; }"
+        if fixture.count(stub) != 1:
+            raise ValueError("unexpected controller logging stub")
+        fixture = fixture.replace(
+            stub,
+            r"""static void info(const char *fmt,...) {
+    if (strncmp(fmt, "SOP_SITE ", 9)) return;
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(stderr, fmt, args);
+    va_end(args);
+    fputc('\n', stderr);
+    fflush(stderr);
+}""",
+        )
     (harness / src.name).write_text(
-        src.read_text()
-        .replace(
+        fixture.replace(
             "*node_bitmap; } partition_t;",
             "*node_bitmap; uint16_t priority_tier; } partition_t;",
         )

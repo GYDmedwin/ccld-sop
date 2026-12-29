@@ -34,6 +34,7 @@ class Evidence:
     replay_from: int | None = None  # only from a validated single-DP survivor proof
     conflict: bool = False
     awaiting_progress: bool = False
+    retry_through: int | None = None  # effective update before the last same-host restart
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,12 @@ def decide(facts: Evidence, resources: Resources = Resources()) -> Plan:
     ):
         return Plan(Action.WAIT, "verify_original_hosts")
     if not lost:
+        # Loading a checkpoint and replaying old work proves the launcher works.
+        # Only new effective work earns another unchanged retry.
+        if facts.retry_through is not None and (
+            facts.common_update is None or facts.common_update <= facts.retry_through
+        ):
+            return Plan(Action.WAIT, "retry_no_progress")
         return Plan(
             Action.RESTART, "original_hosts_rechecked", facts.hosts, scope, step
         )

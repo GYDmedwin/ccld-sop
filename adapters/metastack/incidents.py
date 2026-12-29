@@ -13,6 +13,7 @@ import re
 import subprocess
 
 from cluster_manager.runtime.sop import atomic_json
+from ccld_sop.impact import USER_BLOCKERS
 from .operations import SiteReview, parse_help
 
 
@@ -22,6 +23,11 @@ def _key(*parts):
 
 def _scope(row):
     return (row["job"], row["attempt"], row["epoch"])
+
+
+def _user_blocker(row):
+    # A pending handoff still belongs to the site, whatever the job reports.
+    return row.get("reason") in USER_BLOCKERS and not row.get("request")
 
 
 class IncidentDesk:
@@ -69,14 +75,15 @@ class IncidentDesk:
             ),
         )
 
-    def _cancel_pending(self, row, kinds):
+    def _cancel_pending(self, row, kinds, *, include_current=False):
+        through = row["revision"] if include_current else row["revision"] - 1
         for n in self.deliveries.values():
             if (
                 n["route"] == "pending"
                 and n["kind"] in kinds
                 and tuple(n["scope"]) == _scope(row)
                 and n["reference"] == row["id"]
-                and n["revision"] < row["revision"]
+                and n["revision"] <= through
             ):
                 n["route"] = "superseded"
 
@@ -142,6 +149,14 @@ class IncidentDesk:
             text += " Throughput has not yet been verified."
         return text + " No user action is needed."
 
+    def _settle_user(self, row):
+        # An ended job cannot be restarted in this run. A failure still warrants
+        # delivering the reason, even if the terminal hook beats the inbox.
+        row["resolution"] = "verified_end"
+        final = self.data["terminal"][_key(row["job"], row["attempt"])]
+        if final["outcome"] != "failed":
+            self._cancel_pending(row, {"intervention"}, include_current=True)
+
     def _help(self, row, previous):
         if row["state"] == "withdrawn":
             if row.get("request") or not previous:
@@ -152,9 +167,40 @@ class IncidentDesk:
                 row["retired_request"] = previous["request"]
                 if "review" in previous:
                     row["review"] = previous["review"]
-            self._cancel_pending(row, {"review", "checkpoint", "authorization"})
+            self._cancel_pending(
+                row, {"review", "checkpoint", "authorization", "intervention"}
+            )
             row["resolution"] = "withdrawn"
             return
+        if _user_blocker(row):
+            self._cancel_pending(
+                row, {"review", "checkpoint", "authorization", "blocked"}
+            )
+            if not previous or previous["reason"] != row["reason"]:
+                why = (
+                    "The job reported conflicting execution requirements."
+                    if row["reason"] == "unchanged_input_conflict"
+                    else "The retry made no verified progress beyond the previous run."
+                )
+                step = (
+                    f" Last confirmed update {row['common']}."
+                    if row["common"] is not None
+                    else ""
+                )
+                self._notice(
+                    row,
+                    "user",
+                    "intervention",
+                    f"Automatic restart stopped. {why}{step} "
+                    "Review the job logs and inputs before retrying.",
+                )
+            # The notice requests action without claiming an unknown root cause.
+            # A later progress check must not send the generic no-action message.
+            row["announced"] = True
+            if self._ended(row):
+                self._settle_user(row)
+            return
+        self._cancel_pending(row, {"intervention"})
         prior = self.cases.get(_key(*_scope(row), "IMPACT", row["request"]))
         if (not previous or previous["reason"] != row["reason"]) and not (
             prior and prior["result"] == "unconfirmed" or self._verified_help(row)
@@ -557,6 +603,8 @@ class IncidentDesk:
         for row in self.cases.values():
             if self._ended(row):
                 self._retire(row)
+                if _user_blocker(row) and not row.get("resolution"):
+                    self._settle_user(row)
         self.save()
 
     def _ended(self, row):

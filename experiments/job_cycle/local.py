@@ -94,7 +94,8 @@ def run(folder, case):
             (nxt / "watch").mkdir()
             r.put(
                 nxt / "manifest.json",
-                dict(meta, epoch=action["epoch"], resume_step=action["checkpoint"]),
+                dict(meta, epoch=action["epoch"], resume_step=action["checkpoint"],
+                     **({"restart": action["restart"]} if "restart" in action else {})),
             )
             r.put(nxt / "domain.json", domain)
             proof = pair.wait(nxt, new, "proof")

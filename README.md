@@ -54,6 +54,14 @@ REPLACE 24 ('node-a', 'node-c')
 
 `decide()` returns a plan. It never launches processes or allocates nodes.
 
+## When to stop retrying
+
+The job can decide whether to retry without identifying a software or hardware cause. If the runtime verifies conflicting execution requirements, the job suspends automatic retries and asks the cluster to notify the user. A suspicion alone leaves the normal progress, checkpoint and host checks in place.
+
+Suppose the job restarts from step 24 after all ranks reached step 25. Repeating step 25 confirms that training resumed. If training stops again before the group completes a new effective update, the job pauses further same-host retries. Once the group advances past step 25, a later interruption can qualify for another retry.
+
+The [retry guide](experiments/job_cycle/RETRY.md) describes how the job carries this progress boundary across launches, how the cluster handles user intervention, and how to run the CPU integration tests.
+
 ## How the layers coordinate
 
 | Layer | Responsibility | Code |

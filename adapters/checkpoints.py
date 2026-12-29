@@ -77,12 +77,17 @@ class FencedGroup:
     batch: int
 
 
+class LocalRetryStopped(Exception):
+    """All replacement writers have already exited on the original allocation."""
+
+
 class CheckpointRestart:
     """Site callbacks must stop all old writers and return fresh supervised evidence.
 
     retire(activation) returns the joined/fenced instance IDs, including prior
     exits, or a FencedGroup for fixed-work training. launch(activation) returns (request_id, new DecisionInbox, optional
-    rank->digest map). Neither callback may allocate or release nodes.
+    rank->digest map). Copy action["restart"], when present, into the new
+    manifest before starting the workers. Neither callback may allocate or release nodes.
     elastic(binding, directory, step) is an optional read-only Snapshot
     provider. A changed layout requires a restored-state digest per rank.
     """
@@ -191,6 +196,17 @@ class CheckpointRestart:
             or verify() != expected
         ):
             raise ValueError("partition changed during retirement")
+        if operation == "restart" and partition is None:
+            high = max(step, p.view.steps.updated or 0)
+            if (
+                cursor and type(cursor.step) is int and type(cursor.batch) is int
+                and cursor.batch > 0 and cursor.samples == cursor.step * cursor.batch
+            ):
+                high = max(high, cursor.step)
+            action["restart"] = dict(
+                job=p.manager.job_name, attempt=p.view.attempt,
+                epoch=activation["epoch"], basis=step, high_water=high,
+            )
         token, inbox, digests = self.launch(deepcopy(action))
         view = inbox.view
         layout = Layout.read(view)
@@ -206,13 +222,23 @@ class CheckpointRestart:
             or layout.devices != devices
             or layout.groups != groups
             or set(old.instances) & set(layout.instances)
-            or view.exits
             or view.unavailable
             or not steps
             or steps.issue
             or steps.expected_load != step
             or view.loaded != step
-            or steps.first_after_load is None
+        ):
+            raise ValueError("unverified restart")
+        conflict = getattr(inbox, "requirement_conflict", False) is True
+        if (
+            "restart" in action and len(view.exits) == view.world
+            and steps.first_after_load is None and not inbox.pending_evidence()
+        ):
+            raise LocalRetryStopped(
+                "unchanged_input_conflict" if conflict else "retry_no_progress"
+            )
+        if (
+            view.exits or conflict or steps.first_after_load is None
             or steps.first_after_load <= step
         ):
             raise ValueError("unverified restart")
@@ -232,6 +258,18 @@ class CheckpointRestart:
                     values = {digests[i] for i in members}
                     if len(values) != 1 or not all(values):
                         raise ValueError("inconsistent replica shard")
+        if "restart" in action:
+            # Older callbacks return an observation-only inbox. Persist the
+            # boundary before handing over decision authority in that case.
+            from cluster_manager.runtime.sop import atomic_json
+
+            path = inbox.root / "manifest.json"
+            meta = json.loads(path.read_text())
+            if "restart" not in meta:
+                atomic_json(path, dict(meta, restart=action["restart"]))
+            elif meta["restart"] != action["restart"]:
+                raise ValueError("unverified restart history")
+            inbox.retry_through = action["restart"]["high_water"]
         # The new inbox has proved the exact handoff. It can now feed progress
         # to the original operation, without inheriting any capacity authority.
         if (

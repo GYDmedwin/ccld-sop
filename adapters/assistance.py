@@ -36,6 +36,9 @@ class JobAssistance(JobOutbox):
         # Keep the execution policy's old HOLD reason. A matching controller
         # receipt can tell the site exactly which deadline or lease ended.
         reason = hold["reason"]
+        if hold.get("owner") == "user":
+            self.request(reason, common, progress="interrupted")
+            return
         if reason == "capacity_exhausted" and hold.get("site_reason"):
             reason = "capacity_" + hold["site_reason"]
         # A handoff acknowledgement can be missing after verified resumption.
@@ -73,6 +76,9 @@ class JobAssistance(JobOutbox):
             session, "receiving", None
         )
         if plan.action == Action.WAIT and not waiting:
+            if follow_up and follow_up.get("owner") == "user":
+                self.request(follow_up["reason"], facts.common_update, progress=progress)
+                return
             if (
                 follow_up
                 and follow_up.get("owner") == "operator"

@@ -15,6 +15,7 @@ from cluster_manager.config.global_config import (
     logger,
 )
 from ccld_sop.policy import Action, Evidence, Plan, Resources, decide
+from ccld_sop.impact import USER_BLOCKERS
 from adapters.observation import TrainingReview
 from adapters.runtime import RuntimeInbox, DEVICE_KINDS
 from adapters.impact import JobReports
@@ -30,6 +31,19 @@ class DecisionInbox(RuntimeInbox):
         self.opened_wait = False
         self.start = None
         meta = json.loads((self.root / "manifest.json").read_text())
+        self.retry_through = None
+        if "restart" in meta:
+            record = meta["restart"]
+            high = record["high_water"]
+            if (
+                record["job"] != self.job
+                or any(record[k] != v for k, v in self.binding.items())
+                or record["basis"] != meta.get("resume_step")
+                or type(record["basis"]) is not int
+                or type(high) is not int or high < record["basis"]
+            ):
+                raise ValueError("invalid restart history for this generation")
+            self.retry_through = high
         expected = meta.get("transport_ranks", [])
         if (
             not isinstance(expected, list)
@@ -41,6 +55,21 @@ class DecisionInbox(RuntimeInbox):
         self.review = TrainingReview(
             self._transport_health, meta.get("reference_step_ms")
         )
+
+    def pending_evidence(self):
+        """A bounded poll may have stopped partway through a recovery stream."""
+        for path, offset in self.offsets.items():
+            if path.parent.name not in ("watch", "events", "steps"):
+                continue
+            try:
+                if path.stat().st_size > offset:
+                    with path.open("rb") as stream:
+                        stream.seek(offset)
+                        if stream.readline().endswith(b"\n"):
+                            return True
+            except OSError:
+                return True
+        return False
 
     def receive(self, event):
         m = event.payload
@@ -127,6 +156,9 @@ class Planner:
         m = event.payload
         self.dirty = True
         if event.type == EventType.RECOVERY_EVIDENCE:
+            if self.inbox.requirement_conflict and not self.blocked:
+                self.blocked = True
+                self.block_reason = "unchanged_input_conflict"
             if m.get("kind") == "step_end" and m.get("skipped"):
                 self.inbox.skipped = True
             if self.inbox.opened_wait:
@@ -377,7 +409,10 @@ class Planner:
             replay_from=self._survivor_point(hosts),
             conflict=conflict or gap,
             awaiting_progress=pending,
+            retry_through=self.inbox.retry_through,
         )
+        if facts.retry_through is not None:
+            summary["restart_high_water"] = facts.retry_through
         plan = decide(
             facts, self.resources if self.probe_key == "mandatory" else Resources()
         )
@@ -389,6 +424,10 @@ class Planner:
             plan = replace(plan, reason="step_observation_unknown")
         if self.block_reason:
             plan = Plan(Action.WAIT, self.block_reason)
+        if (plan.action == Action.RESTART or plan.reason == "retry_no_progress") and (
+            self.inbox.pending_evidence()
+        ):
+            plan = Plan(Action.WAIT, "reading_retry_evidence")
         session = self.capacity
         benefit = None
         try:
@@ -542,6 +581,10 @@ class Planner:
 
         if self.capacity and self.capacity.hold:
             return self.capacity.hold
+        if plan.reason in USER_BLOCKERS:
+            return item("user", plan.reason, "review the job before retrying unchanged")
+        if plan.reason == "reading_retry_evidence":
+            return item("CM", plan.reason, "finish reading the current evidence")
         if (
             self.blocked
             or plan.reason

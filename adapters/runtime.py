@@ -16,11 +16,76 @@ DEVICE_KINDS = frozenset((
 ))
 
 
+def _requirement_conflict(msg, view):
+    """Accept a witnessed incompatibility, independent of attribution to a rank."""
+    if (
+        msg.get("provisional")
+        or msg.get("observed_after_completion")
+        or msg.get("category") == "coverage_gap"
+    ):
+        return False
+    if msg.get("kind") == "requirement_conflict":
+        # Producers compare requirements on the same input/configuration.
+        # Keep the two opaque witness IDs local to the observer.
+        tokens = (msg.get("expected"), msg.get("observed"))
+        return (
+            msg.get("verified") is True
+            and all(isinstance(x, str) and x.strip() for x in tokens)
+            and tokens[0].strip() != tokens[1].strip()
+        )
+
+    # The analyzer already partitions *local* ranks by signature. A tie can
+    # prove disagreement even if the analyzer cannot identify a faulty rank.
+    event = view.communication
+    groups = msg.get("operation_signature_groups")
+    if (
+        not event
+        or msg.get("category") not in ("collective_mismatch", "hang")
+        or msg.get("kind") not in ("H2", "undetermined")
+        or "blocked_by_op_count" in msg
+        or msg.get("missing_ranks") or msg.get("unknown_ranks")
+        or msg.get("rank_mapping_status") != "verified"
+        or event.get("domain_source") == "conflict"
+        or not isinstance(groups, list)
+        or len(groups) < 2
+    ):
+        return False
+    members = msg.get("comm_members")
+    if (
+        not isinstance(members, list)
+        or not all(type(r) is int and 0 <= r < view.world for r in members)
+        or len(set(members)) != len(members)
+    ):
+        return False
+    ranks, signatures = [], set()
+    width = None
+    for group in groups:
+        if not isinstance(group, dict):
+            return False
+        local, sig = group.get("ranks"), group.get("signature")
+        if (
+            not isinstance(local, list) or not local or not all(type(r) is int for r in local)
+            or not isinstance(sig, list) or len(sig) not in (3, 4, 5, 6)
+            or (width and width != len(sig))
+            or type(sig[1]) is not int or sig[1] < 0
+            or not all(isinstance(s, str) and s.strip() for s in sig[:1] + sig[2:])
+        ):
+            return False
+        width = len(sig)
+        ranks.extend(local)
+        # op/count/type and optional reduction are API requirements.
+        # Differences in the selected algorithm or protocol alone do not count.
+        api = sig[:3] + (sig[-1:] if width in (4, 6) else [])
+        signatures.add(tuple(s.strip().lower() if isinstance(s, str) else s for s in api))
+    return len(signatures) > 1 and sorted(ranks) == list(range(len(members)))
+
+
 class RuntimeInbox(BalancedInbox):
     def __init__(self, root, job_name, *, local_hardware=True):
         super().__init__(root, job_name)
         self.job = job_name
         self._read_nodes = False
+        self.requirement_conflict = False
         self.coverage = Coverage()
         self.runtime_events = RuntimeEvents(
             self.root, self.view, HostProbe() if local_hardware else None, self.job
@@ -129,6 +194,15 @@ class RuntimeInbox(BalancedInbox):
         if not scoped:
             return summary
         if event.type == EventType.RECOVERY_EVIDENCE:
+            if (
+                not self.requirement_conflict
+                and (m.get("kind") == "requirement_conflict" or "operation_signature_groups" in m)
+                and _requirement_conflict(m, self.view)
+            ):
+                self.requirement_conflict = True
+                signals.training(
+                    "requirement_conflict", stamp=m.get("observed_ns") or m.get("watch_time_ns")
+                )
             if self.view.communication:
                 signals.communication(self.view.communication, m.get("watch_time_ns"))
             elif m.get("kind") in ("process_start", "process_exit"):

@@ -17,3 +17,4 @@ experiments/q31/to_continuity.patch whitespace=-blank-at-eol
 experiments/q31/to_watch.patch whitespace=-blank-at-eol
 experiments/q31/to_delayed.patch whitespace=-blank-at-eol
 experiments/q31/to_convergence.patch whitespace=-blank-at-eol
+experiments/q31/to_retry.patch whitespace=-blank-at-eol

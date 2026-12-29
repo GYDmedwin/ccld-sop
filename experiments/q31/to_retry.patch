@@ -1,0 +1,495 @@
+diff --git a/adapters/assistance.py b/adapters/assistance.py
+index 2e86b43..187bb45 100644
+--- a/adapters/assistance.py
++++ b/adapters/assistance.py
+@@ -36,6 +36,9 @@ class JobAssistance(JobOutbox):
+         # Keep the execution policy's old HOLD reason. A matching controller
+         # receipt can tell the site exactly which deadline or lease ended.
+         reason = hold["reason"]
++        if hold.get("owner") == "user":
++            self.request(reason, common, progress="interrupted")
++            return
+         if reason == "capacity_exhausted" and hold.get("site_reason"):
+             reason = "capacity_" + hold["site_reason"]
+         # A handoff acknowledgement can be missing after verified resumption.
+@@ -73,6 +76,9 @@ class JobAssistance(JobOutbox):
+             session, "receiving", None
+         )
+         if plan.action == Action.WAIT and not waiting:
++            if follow_up and follow_up.get("owner") == "user":
++                self.request(follow_up["reason"], facts.common_update, progress=progress)
++                return
+             if (
+                 follow_up
+                 and follow_up.get("owner") == "operator"
+diff --git a/adapters/checkpoints.py b/adapters/checkpoints.py
+index 63c4a3f..9607695 100644
+--- a/adapters/checkpoints.py
++++ b/adapters/checkpoints.py
+@@ -77,12 +77,17 @@ class FencedGroup:
+     batch: int
+ 
+ 
++class LocalRetryStopped(Exception):
++    """All replacement writers have already exited on the original allocation."""
++
++
+ class CheckpointRestart:
+     """Site callbacks must stop all old writers and return fresh supervised evidence.
+ 
+     retire(activation) returns the joined/fenced instance IDs, including prior
+     exits, or a FencedGroup for fixed-work training. launch(activation) returns (request_id, new DecisionInbox, optional
+-    rank->digest map). Neither callback may allocate or release nodes.
++    rank->digest map). Copy action["restart"], when present, into the new
++    manifest before starting the workers. Neither callback may allocate or release nodes.
+     elastic(binding, directory, step) is an optional read-only Snapshot
+     provider. A changed layout requires a restored-state digest per rank.
+     """
+@@ -191,6 +196,17 @@ class CheckpointRestart:
+             or verify() != expected
+         ):
+             raise ValueError("partition changed during retirement")
++        if operation == "restart" and partition is None:
++            high = max(step, p.view.steps.updated or 0)
++            if (
++                cursor and type(cursor.step) is int and type(cursor.batch) is int
++                and cursor.batch > 0 and cursor.samples == cursor.step * cursor.batch
++            ):
++                high = max(high, cursor.step)
++            action["restart"] = dict(
++                job=p.manager.job_name, attempt=p.view.attempt,
++                epoch=activation["epoch"], basis=step, high_water=high,
++            )
+         token, inbox, digests = self.launch(deepcopy(action))
+         view = inbox.view
+         layout = Layout.read(view)
+@@ -206,13 +222,23 @@ class CheckpointRestart:
+             or layout.devices != devices
+             or layout.groups != groups
+             or set(old.instances) & set(layout.instances)
+-            or view.exits
+             or view.unavailable
+             or not steps
+             or steps.issue
+             or steps.expected_load != step
+             or view.loaded != step
+-            or steps.first_after_load is None
++        ):
++            raise ValueError("unverified restart")
++        conflict = getattr(inbox, "requirement_conflict", False) is True
++        if (
++            "restart" in action and len(view.exits) == view.world
++            and steps.first_after_load is None and not inbox.pending_evidence()
++        ):
++            raise LocalRetryStopped(
++                "unchanged_input_conflict" if conflict else "retry_no_progress"
++            )
++        if (
++            view.exits or conflict or steps.first_after_load is None
+             or steps.first_after_load <= step
+         ):
+             raise ValueError("unverified restart")
+@@ -232,6 +258,18 @@ class CheckpointRestart:
+                     values = {digests[i] for i in members}
+                     if len(values) != 1 or not all(values):
+                         raise ValueError("inconsistent replica shard")
++        if "restart" in action:
++            # Older callbacks return an observation-only inbox. Persist the
++            # boundary before handing over decision authority in that case.
++            from cluster_manager.runtime.sop import atomic_json
++
++            path = inbox.root / "manifest.json"
++            meta = json.loads(path.read_text())
++            if "restart" not in meta:
++                atomic_json(path, dict(meta, restart=action["restart"]))
++            elif meta["restart"] != action["restart"]:
++                raise ValueError("unverified restart history")
++            inbox.retry_through = action["restart"]["high_water"]
+         # The new inbox has proved the exact handoff. It can now feed progress
+         # to the original operation, without inheriting any capacity authority.
+         if (
+diff --git a/adapters/cm.py b/adapters/cm.py
+index 8b613b5..996b9dd 100644
+--- a/adapters/cm.py
++++ b/adapters/cm.py
+@@ -15,6 +15,7 @@ from cluster_manager.config.global_config import (
+     logger,
+ )
+ from ccld_sop.policy import Action, Evidence, Plan, Resources, decide
++from ccld_sop.impact import USER_BLOCKERS
+ from adapters.observation import TrainingReview
+ from adapters.runtime import RuntimeInbox, DEVICE_KINDS
+ from adapters.impact import JobReports
+@@ -30,6 +31,19 @@ class DecisionInbox(RuntimeInbox):
+         self.opened_wait = False
+         self.start = None
+         meta = json.loads((self.root / "manifest.json").read_text())
++        self.retry_through = None
++        if "restart" in meta:
++            record = meta["restart"]
++            high = record["high_water"]
++            if (
++                record["job"] != self.job
++                or any(record[k] != v for k, v in self.binding.items())
++                or record["basis"] != meta.get("resume_step")
++                or type(record["basis"]) is not int
++                or type(high) is not int or high < record["basis"]
++            ):
++                raise ValueError("invalid restart history for this generation")
++            self.retry_through = high
+         expected = meta.get("transport_ranks", [])
+         if (
+             not isinstance(expected, list)
+@@ -42,6 +56,21 @@ class DecisionInbox(RuntimeInbox):
+             self._transport_health, meta.get("reference_step_ms")
+         )
+ 
++    def pending_evidence(self):
++        """A bounded poll may have stopped partway through a recovery stream."""
++        for path, offset in self.offsets.items():
++            if path.parent.name not in ("watch", "events", "steps"):
++                continue
++            try:
++                if path.stat().st_size > offset:
++                    with path.open("rb") as stream:
++                        stream.seek(offset)
++                        if stream.readline().endswith(b"\n"):
++                            return True
++            except OSError:
++                return True
++        return False
++
+     def receive(self, event):
+         m = event.payload
+         pending = len(self.view.alerts) + len(self.view.pair_waits)
+@@ -127,6 +156,9 @@ class Planner:
+         m = event.payload
+         self.dirty = True
+         if event.type == EventType.RECOVERY_EVIDENCE:
++            if self.inbox.requirement_conflict and not self.blocked:
++                self.blocked = True
++                self.block_reason = "unchanged_input_conflict"
+             if m.get("kind") == "step_end" and m.get("skipped"):
+                 self.inbox.skipped = True
+             if self.inbox.opened_wait:
+@@ -377,7 +409,10 @@ class Planner:
+             replay_from=self._survivor_point(hosts),
+             conflict=conflict or gap,
+             awaiting_progress=pending,
++            retry_through=self.inbox.retry_through,
+         )
++        if facts.retry_through is not None:
++            summary["restart_high_water"] = facts.retry_through
+         plan = decide(
+             facts, self.resources if self.probe_key == "mandatory" else Resources()
+         )
+@@ -389,6 +424,10 @@ class Planner:
+             plan = replace(plan, reason="step_observation_unknown")
+         if self.block_reason:
+             plan = Plan(Action.WAIT, self.block_reason)
++        if (plan.action == Action.RESTART or plan.reason == "retry_no_progress") and (
++            self.inbox.pending_evidence()
++        ):
++            plan = Plan(Action.WAIT, "reading_retry_evidence")
+         session = self.capacity
+         benefit = None
+         try:
+@@ -542,6 +581,10 @@ class Planner:
+ 
+         if self.capacity and self.capacity.hold:
+             return self.capacity.hold
++        if plan.reason in USER_BLOCKERS:
++            return item("user", plan.reason, "review the job before retrying unchanged")
++        if plan.reason == "reading_retry_evidence":
++            return item("CM", plan.reason, "finish reading the current evidence")
+         if (
+             self.blocked
+             or plan.reason
+diff --git a/adapters/coordination.py b/adapters/coordination.py
+index 53357c3..2730c9a 100644
+--- a/adapters/coordination.py
++++ b/adapters/coordination.py
+@@ -10,7 +10,8 @@ import time
+ from ccld_sop.capacity import CapacityPort, Request, demand
+ from ccld_sop.elastic import ElasticPlan
+ from ccld_sop.policy import Action, Plan
+-from .checkpoints import CheckpointRestart, claim, distinct
++from .checkpoints import CheckpointRestart, LocalRetryStopped, claim, distinct
++from ccld_sop.impact import USER_BLOCKERS
+ 
+ 
+ class Coordination:
+@@ -300,6 +301,8 @@ class Coordination:
+                 raise ValueError("missing native proof")
+         except Exception as exc:
+             native = dict(unknown=type(exc).__name__)
++            if reason in USER_BLOCKERS:
++                reason = "restart_unconfirmed"
+         first = getattr(getattr(self.planner, "dp", None), "first_commit", None)
+         # A missing ACK or return receipt after observed training progress
+         # leaves a site obligation. It cannot revoke the job's observation.
+@@ -322,6 +325,11 @@ class Coordination:
+             next_check="verify current allocation and workers before any retry or release",
+             monotonic_ns=time.monotonic_ns(),
+         )
++        if reason in USER_BLOCKERS and receipt["status"] == "LOCAL" and not self.need:
++            # A witnessed exit of the entire new group is a known failed retry.
++            # No grant is outstanding and no resumption can be reported.
++            self.operation = None
++            self.hold.update(owner="user", next_check="review the job before retrying")
+         if receipt.get("site_reason"):
+             self.hold["site_reason"] = receipt["site_reason"]
+         if (
+@@ -676,6 +684,9 @@ class Coordination:
+                 )
+             self.record("verified", reply=reply, first=proof)
+             return proof
++        except LocalRetryStopped as failure:
++            self.escalate(str(failure), req, receipt, step)
++            return None
+         except Exception:
+             self.escalate("restart_unconfirmed", req, receipt, step)
+             raise
+diff --git a/adapters/metastack/incidents.py b/adapters/metastack/incidents.py
+index 330ed12..96439e0 100644
+--- a/adapters/metastack/incidents.py
++++ b/adapters/metastack/incidents.py
+@@ -13,6 +13,7 @@ import re
+ import subprocess
+ 
+ from cluster_manager.runtime.sop import atomic_json
++from ccld_sop.impact import USER_BLOCKERS
+ from .operations import SiteReview, parse_help
+ 
+ 
+@@ -24,6 +25,11 @@ def _scope(row):
+     return (row["job"], row["attempt"], row["epoch"])
+ 
+ 
++def _user_blocker(row):
++    # A pending handoff still belongs to the site, whatever the job reports.
++    return row.get("reason") in USER_BLOCKERS and not row.get("request")
++
++
+ class IncidentDesk:
+     def __init__(self, directory):
+         self.root = Path(directory)
+@@ -69,14 +75,15 @@ class IncidentDesk:
+             ),
+         )
+ 
+-    def _cancel_pending(self, row, kinds):
++    def _cancel_pending(self, row, kinds, *, include_current=False):
++        through = row["revision"] if include_current else row["revision"] - 1
+         for n in self.deliveries.values():
+             if (
+                 n["route"] == "pending"
+                 and n["kind"] in kinds
+                 and tuple(n["scope"]) == _scope(row)
+                 and n["reference"] == row["id"]
+-                and n["revision"] < row["revision"]
++                and n["revision"] <= through
+             ):
+                 n["route"] = "superseded"
+ 
+@@ -142,6 +149,14 @@ class IncidentDesk:
+             text += " Throughput has not yet been verified."
+         return text + " No user action is needed."
+ 
++    def _settle_user(self, row):
++        # An ended job cannot be restarted in this run. A failure still warrants
++        # delivering the reason, even if the terminal hook beats the inbox.
++        row["resolution"] = "verified_end"
++        final = self.data["terminal"][_key(row["job"], row["attempt"])]
++        if final["outcome"] != "failed":
++            self._cancel_pending(row, {"intervention"}, include_current=True)
++
+     def _help(self, row, previous):
+         if row["state"] == "withdrawn":
+             if row.get("request") or not previous:
+@@ -152,9 +167,40 @@ class IncidentDesk:
+                 row["retired_request"] = previous["request"]
+                 if "review" in previous:
+                     row["review"] = previous["review"]
+-            self._cancel_pending(row, {"review", "checkpoint", "authorization"})
++            self._cancel_pending(
++                row, {"review", "checkpoint", "authorization", "intervention"}
++            )
+             row["resolution"] = "withdrawn"
+             return
++        if _user_blocker(row):
++            self._cancel_pending(
++                row, {"review", "checkpoint", "authorization", "blocked"}
++            )
++            if not previous or previous["reason"] != row["reason"]:
++                why = (
++                    "The job reported conflicting execution requirements."
++                    if row["reason"] == "unchanged_input_conflict"
++                    else "The retry made no verified progress beyond the previous run."
++                )
++                step = (
++                    f" Last confirmed update {row['common']}."
++                    if row["common"] is not None
++                    else ""
++                )
++                self._notice(
++                    row,
++                    "user",
++                    "intervention",
++                    f"Automatic restart stopped. {why}{step} "
++                    "Review the job logs and inputs before retrying.",
++                )
++            # The notice requests action without claiming an unknown root cause.
++            # A later progress check must not send the generic no-action message.
++            row["announced"] = True
++            if self._ended(row):
++                self._settle_user(row)
++            return
++        self._cancel_pending(row, {"intervention"})
+         prior = self.cases.get(_key(*_scope(row), "IMPACT", row["request"]))
+         if (not previous or previous["reason"] != row["reason"]) and not (
+             prior and prior["result"] == "unconfirmed" or self._verified_help(row)
+@@ -557,6 +603,8 @@ class IncidentDesk:
+         for row in self.cases.values():
+             if self._ended(row):
+                 self._retire(row)
++                if _user_blocker(row) and not row.get("resolution"):
++                    self._settle_user(row)
+         self.save()
+ 
+     def _ended(self, row):
+diff --git a/adapters/runtime.py b/adapters/runtime.py
+index d6c2fe2..347740f 100644
+--- a/adapters/runtime.py
++++ b/adapters/runtime.py
+@@ -16,11 +16,76 @@ DEVICE_KINDS = frozenset((
+ ))
+ 
+ 
++def _requirement_conflict(msg, view):
++    """Accept a witnessed incompatibility, independent of attribution to a rank."""
++    if (
++        msg.get("provisional")
++        or msg.get("observed_after_completion")
++        or msg.get("category") == "coverage_gap"
++    ):
++        return False
++    if msg.get("kind") == "requirement_conflict":
++        # Producers compare requirements on the same input/configuration.
++        # Keep the two opaque witness IDs local to the observer.
++        tokens = (msg.get("expected"), msg.get("observed"))
++        return (
++            msg.get("verified") is True
++            and all(isinstance(x, str) and x.strip() for x in tokens)
++            and tokens[0].strip() != tokens[1].strip()
++        )
++
++    # The analyzer already partitions *local* ranks by signature. A tie can
++    # prove disagreement even if the analyzer cannot identify a faulty rank.
++    event = view.communication
++    groups = msg.get("operation_signature_groups")
++    if (
++        not event
++        or msg.get("category") not in ("collective_mismatch", "hang")
++        or msg.get("kind") not in ("H2", "undetermined")
++        or "blocked_by_op_count" in msg
++        or msg.get("missing_ranks") or msg.get("unknown_ranks")
++        or msg.get("rank_mapping_status") != "verified"
++        or event.get("domain_source") == "conflict"
++        or not isinstance(groups, list)
++        or len(groups) < 2
++    ):
++        return False
++    members = msg.get("comm_members")
++    if (
++        not isinstance(members, list)
++        or not all(type(r) is int and 0 <= r < view.world for r in members)
++        or len(set(members)) != len(members)
++    ):
++        return False
++    ranks, signatures = [], set()
++    width = None
++    for group in groups:
++        if not isinstance(group, dict):
++            return False
++        local, sig = group.get("ranks"), group.get("signature")
++        if (
++            not isinstance(local, list) or not local or not all(type(r) is int for r in local)
++            or not isinstance(sig, list) or len(sig) not in (3, 4, 5, 6)
++            or (width and width != len(sig))
++            or type(sig[1]) is not int or sig[1] < 0
++            or not all(isinstance(s, str) and s.strip() for s in sig[:1] + sig[2:])
++        ):
++            return False
++        width = len(sig)
++        ranks.extend(local)
++        # op/count/type and optional reduction are API requirements.
++        # Differences in the selected algorithm or protocol alone do not count.
++        api = sig[:3] + (sig[-1:] if width in (4, 6) else [])
++        signatures.add(tuple(s.strip().lower() if isinstance(s, str) else s for s in api))
++    return len(signatures) > 1 and sorted(ranks) == list(range(len(members)))
++
++
+ class RuntimeInbox(BalancedInbox):
+     def __init__(self, root, job_name, *, local_hardware=True):
+         super().__init__(root, job_name)
+         self.job = job_name
+         self._read_nodes = False
++        self.requirement_conflict = False
+         self.coverage = Coverage()
+         self.runtime_events = RuntimeEvents(
+             self.root, self.view, HostProbe() if local_hardware else None, self.job
+@@ -129,6 +194,15 @@ class RuntimeInbox(BalancedInbox):
+         if not scoped:
+             return summary
+         if event.type == EventType.RECOVERY_EVIDENCE:
++            if (
++                not self.requirement_conflict
++                and (m.get("kind") == "requirement_conflict" or "operation_signature_groups" in m)
++                and _requirement_conflict(m, self.view)
++            ):
++                self.requirement_conflict = True
++                signals.training(
++                    "requirement_conflict", stamp=m.get("observed_ns") or m.get("watch_time_ns")
++                )
+             if self.view.communication:
+                 signals.communication(self.view.communication, m.get("watch_time_ns"))
+             elif m.get("kind") in ("process_start", "process_exit"):
+diff --git a/ccld_sop/impact.py b/ccld_sop/impact.py
+index 29d9f86..97d4e53 100644
+--- a/ccld_sop/impact.py
++++ b/ccld_sop/impact.py
+@@ -2,6 +2,8 @@
+ 
+ from dataclasses import dataclass
+ 
++USER_BLOCKERS = frozenset(("unchanged_input_conflict", "retry_no_progress"))
++
+ 
+ @dataclass(frozen=True, slots=True)
+ class OperationUpdate:
+diff --git a/ccld_sop/policy.py b/ccld_sop/policy.py
+index 7bc1610..60c61a5 100644
+--- a/ccld_sop/policy.py
++++ b/ccld_sop/policy.py
+@@ -34,6 +34,7 @@ class Evidence:
+     replay_from: int | None = None  # only from a validated single-DP survivor proof
+     conflict: bool = False
+     awaiting_progress: bool = False
++    retry_through: int | None = None  # effective update before the last same-host restart
+ 
+ 
+ @dataclass(frozen=True)
+@@ -69,6 +70,12 @@ def decide(facts: Evidence, resources: Resources = Resources()) -> Plan:
+     ):
+         return Plan(Action.WAIT, "verify_original_hosts")
+     if not lost:
++        # Loading a checkpoint and replaying old work proves the launcher works.
++        # Only new effective work earns another unchanged retry.
++        if facts.retry_through is not None and (
++            facts.common_update is None or facts.common_update <= facts.retry_through
++        ):
++            return Plan(Action.WAIT, "retry_no_progress")
+         return Plan(
+             Action.RESTART, "original_hosts_rechecked", facts.hosts, scope, step
+         )

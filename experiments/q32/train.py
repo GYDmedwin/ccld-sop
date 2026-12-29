@@ -165,6 +165,11 @@ for i in range(start + 1, init["updates"] + 1):
             raise ValueError("retirement command changed between peers")
     if retired_by:
         break
+    # Optional fault-injection barrier in the private CPU lab. The supervisor
+    # can now interrupt either worker at a reproducible, completed update.
+    if i == init.get("pause_after"):
+        atomic_json(root / f"paused-{rank}.json", i)
+        wait(root / "resume.json")
 for conn in paths:
     conn.close()
 atomic_json(

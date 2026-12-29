@@ -19,19 +19,19 @@ from cluster_manager.node_management.recovery_channel import RecoveryChannel
 @contextmanager
 def controller(folder, site, init, *, protect=None):
     with TemporaryDirectory() as root:
-        exe = compile_controller(Path(root), "../tests/operations")
-        with subprocess.Popen(
+        exe = compile_controller(Path(root), "../tests/operations", site_events=True)
+        with (folder / "ctld.log").open("a") as log, subprocess.Popen(
             [exe, "cycle"],
             text=True,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
+            stderr=log,
         ) as process:
             try:
                 api = FrontEnd(folder, process, site)
                 site.current_job_id = init["job"]
                 site.recovery_channel = lambda hosts: RecoveryChannel(site, hosts)
-                with patch.dict(sys.modules, expand=api):
-                    port = Shared(site, init["hosts"], init["attempt"], init["epoch"])
+                port = api.port_for(init["attempt"], init["epoch"], init["hosts"])
                 if protect is not None:
                     registration = api.exchange(
                         f"peer SOP3:RISK:2222222222222222:{int(protect)}:0:none:v0004"
@@ -55,6 +55,11 @@ class FrontEnd:
 
     def isolate(self):
         assert self.child.poll() is None
+
+    def port_for(self, attempt, epoch, hosts):
+        """Bind each training generation to the same private controller."""
+        with patch.dict(sys.modules, expand=self):
+            return Shared(self.site, hosts, attempt, epoch)
 
     def exchange(self, command):
         with self.lock:
@@ -127,6 +132,13 @@ class FrontEnd:
         return "2"
 
     def run(self, *args):
+        if len(args) == 4 and args[:3] == ("scontrol", "notify", "1"):
+            self.isolate()
+            with self.lock:
+                r.append(
+                    self.log.parent / "user-inbox.jsonl", dict(job=args[2], text=args[3])
+                )
+            return ""
         if args[:3] == ("scontrol", "update", "JobId=1") and args[3] in (
             "NodeList=v0001,v0002",
             "NodeList=v0001",
